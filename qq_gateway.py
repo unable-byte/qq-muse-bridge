@@ -84,29 +84,72 @@ def bind_window_active() -> bool:
         return False
 
 
-def download_attachment(url: str, name_hint: str) -> str:
+def _redact_download_error(err: Exception, url: str) -> str:
+    """Error text safe to store: never keep the attachment URL/fileid."""
+    import re
+
+    text = f"{type(err).__name__}: {err}"
+    if url:
+        text = text.replace(url, "[attachment-url]")
+    # requests errors embed the full path+query (fileid/rkey are credentials):
+    # drop every query string and any leftover sensitive params wholesale.
+    text = re.sub(r"\?[^\s'\"]+", "?[redacted]", text)
+    text = re.sub(r"(fileid|rkey|token|sign)=[^&\s'\"]+", r"\1=[redacted]", text, flags=re.IGNORECASE)
+    return text[:200]
+
+
+def download_attachment(url: str, name_hint: str) -> tuple[str, str, int]:
+    """Download one attachment; return (local_path, route, attempts).
+
+    Routes (official-bot attachment URLs are plain HTTPS GETs, cf. botpy /
+    botgo SDKs): egress proxy from proxy.env first (this VM must egress via
+    egress proxy; direct TLS to the CDN fails here), then one direct
+    attempt as a fallback for deployments with direct egress. Bounded
+    per-attempt timeouts + backoff so a dead CDN fails over to the hook
+    worker's browser route instead of stalling the inbox for minutes.
+    On failure the caller keeps the URL + redacted reason in the inbox
+    record for that browser fallback (URLs expire: worker must be quick).
+    """
     MEDIA_DIR.mkdir(parents=True, exist_ok=True)
     safe = "".join(c for c in name_hint if c.isalnum() or c in "._-") or "attachment"
     dest = MEDIA_DIR / f"{int(time.time())}_{safe}"
+    part = dest.with_suffix(dest.suffix + ".part")
     import requests
 
-    # QQ multimedia CDN can be slow via egress proxy: stream with a long
-    # read timeout and one retry (code-side, agent never sees this).
+    # (route_name, session_kwargs, timeout)
+    plan = [
+        ("proxy", {}, (10, 30)),
+        ("proxy", {}, (10, 30)),
+        ("direct", {"proxies": {"http": None, "https": None}}, (10, 15)),
+    ]
     last_err: Exception | None = None
-    for attempt in range(2):
+    for idx, (route, kwargs, timeout) in enumerate(plan, start=1):
         try:
-            with requests.get(url, headers={"User-Agent": "qq-muse-bridge/1.0"},
-                              timeout=(10, 90), stream=True) as resp:
+            sess = requests.Session()
+            if route == "direct":
+                sess.trust_env = False
+            with sess.get(url, headers={"User-Agent": "qq-muse-bridge/1.0", "Accept": "*/*"},
+                          timeout=timeout, stream=True, **kwargs) as resp:
                 resp.raise_for_status()
-                with dest.open("wb") as f:
+                size = 0
+                with part.open("wb") as f:
                     for chunk in resp.iter_content(chunk_size=65536):
                         if chunk:
                             f.write(chunk)
-            return str(dest)
+                            size += len(chunk)
+            if size <= 0:
+                raise RuntimeError("empty download")
+            part.replace(dest)
+            log(f"attachment downloaded route={route} attempt={idx} bytes={size}")
+            return str(dest), route, idx
         except Exception as e:  # noqa: BLE001
             last_err = e
+            part.unlink(missing_ok=True)
             dest.unlink(missing_ok=True)
-    raise RuntimeError(f"download failed after retry: {last_err}")
+            log(f"attachment attempt {idx} route={route} failed: {_redact_download_error(e, url)[:160]}")
+            if idx < len(plan):
+                time.sleep(2)
+    raise RuntimeError(_redact_download_error(last_err, url) if last_err else "download failed")
 
 
 def handle_event(event_type: str, d: dict) -> None:
@@ -123,9 +166,16 @@ def handle_event(event_type: str, d: dict) -> None:
         url = att.get("url", "")
         if url:
             try:
-                entry["local_path"] = download_attachment(url, att.get("filename", "file"))
+                local_path, route, attempts = download_attachment(url, att.get("filename", "file"))
+                entry["local_path"] = local_path
+                entry["download_route"] = route
+                entry["download_attempts"] = attempts
             except Exception as e:  # noqa: BLE001
+                # Keep att["url"] (already in entry) + redacted reason so the
+                # hook worker can retry via the browser route before expiry.
                 entry["download_error"] = str(e)[:200]
+                entry["download_attempts"] = 3
+                entry["download_failed_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         attachments.append(entry)
 
     owner = load_owner()
