@@ -1,0 +1,161 @@
+# QQ 官方机器人桥接 Muse（qq-muse-bridge）
+
+把 QQ 官方开放平台机器人桥接到 Muse：用户在 QQ 私聊或群里 @机器人 发消息，Muse 收到后处理并回复。
+
+**只走官方路线**：QQ 开放平台机器人（AppID/AppSecret + WebSocket 网关）。不冒充个人 QQ 号，不使用 OneBot / NapCat / Lagrange 等个人号非官方协议端。
+
+> 本仓库只包含桥接代码与部署模板，不包含任何真实凭据、token、openid 或运行时数据。凭据请按下方说明自行申请并存放在本机，不要提交到 Git。
+
+## 架构
+
+```
+QQ 私聊 / 群 @机器人
+  -> QQ 网关（WebSocket，intents 1<<25）
+  -> qq_gateway.py 常驻进程（附件立即下载到本地）
+  -> data/inbox.jsonl（本地收件队列）
+  -> Hook 轮询（只查文件，不调用模型）
+  -> 唤醒 Muse（原子认领：flock + processed.txt 水位，连发合并成一轮）
+  -> qq_reply.py / qq_send.py 回复（被动回复带 msg_id + msg_seq）
+```
+
+主要文件：
+
+| 文件 | 作用 |
+| --- | --- |
+| `qq_gateway.py` | 常驻网关：换 token、连 WebSocket、收消息落盘、写健康状态 |
+| `qq_common.py` | 共享逻辑：token 缓存、REST 发送、owner/健康状态读写 |
+| `qq_claim.py` | 原子认领待回消息（防重复唤醒、连发合并） |
+| `qq_reply.py` | 发送 Muse 的正式回复（按会话合并、msg_seq 协调、失败重试） |
+| `qq_send.py` | 独立发送工具（文本/Markdown/图片/文件） |
+| `qq_bind.py` | 打开主人绑定窗口 |
+| `qq_health.py` | 健康检查（网关状态、积压、绑定状态，不打印密钥） |
+| `qq_patrol.sh` | 代码巡检：掉线自动重装 unit 并重启验证，成功静默、失败退出 1 |
+| `hooks/qq-inbox-watch.sh` | Muse Hook：有未处理的主人消息才唤醒 Muse |
+| `hooks/qq-gateway-patrol.sh` | Muse Hook：定时跑巡检，自愈成功静默、失败才唤醒报告 |
+| `systemd/qq-gateway.service` | systemd 常驻服务模板（需按实际路径修改） |
+
+## 前置条件
+
+- Python 3.10+，可创建虚拟环境
+- 一台可常驻运行的 Linux 主机（网关需要长期在线，见「平台限制」）
+- QQ 开放平台账号，并已创建机器人（见下一步）
+- 如需自动唤醒 Muse：Muse 环境及其 Hook 运行时（`hooks/` 下脚本依赖它；不使用 Muse 时可只用网关 + 队列，自行对接消费端）
+
+## QQ 开放平台设置（q.qq.com）
+
+1. 创建机器人，记下 **AppID / AppSecret**（AppSecret 只在创建时完整展示一次，请妥善保存）。
+2. 事件订阅勾选 C2C 私聊消息（群聊按需）；连接方式选 **WebSocket**，不要填 Webhook 回调地址（两者互斥，填了 Webhook 后 WebSocket 不再推送）。
+3. 先沙箱测试：把自己的 QQ 加为测试用户/测试群，跑通后再发布上线。
+4. 如后台要求 IP 白名单：填写部署主机的实际出口 IP（走代理时以代理出口为准，部署时实测）。
+5. 群聊：把机器人加进群；默认只收 @机器人的消息。如需收群内全部消息，由群管理员在群设置打开「机器人可获取群内全部消息」。
+
+## 凭据存放
+
+QQ 鉴权是 AppID + AppSecret 双密钥，在请求体里换 access_token。本项目默认：凭据只放本机 `.env`（`chmod 600`，不进代码/聊天/日志），systemd 用 `EnvironmentFile` 注入，脚本运行时按字面加载（不做 shell 展开，避免代理密码等特殊字符被改写）。
+
+请勿把真实 `.env`、token 缓存或 `data/` 目录提交到 Git（仓库已用 `.gitignore` 排除）。是否采用本机文件存放凭据，请按你自己的安全要求决定；不接受该方式时请改用你认可的密钥管理方案后再部署常驻进程。
+
+## 部署步骤
+
+以下以部署到 `/opt/qq-muse-bridge` 为例，请替换为你的实际路径。
+
+1. 准备代码与依赖：
+
+   ```bash
+   git clone <本仓库地址> /opt/qq-muse-bridge
+   cd /opt/qq-muse-bridge
+   python3 -m venv .venv
+   .venv/bin/pip install -r requirements.txt
+   ```
+
+2. 配置凭据：
+
+   ```bash
+   cp .env.example .env
+   # 编辑 .env，填入 QQ_APP_ID / QQ_APP_SECRET（如需代理，见下方说明）
+   chmod 600 .env
+   ```
+
+3. 前台试跑：
+
+   ```bash
+   .venv/bin/python qq_gateway.py
+   # 日志出现 READY 和机器人名即连通
+   ```
+
+4. 绑定主人（唯一白名单用户）：
+
+   ```bash
+   .venv/bin/python qq_bind.py
+   # 10 分钟内用你的 QQ 给机器人发第一条私聊，网关自动绑定该用户为唯一主人
+   ```
+
+5. 安装 systemd 常驻服务：
+
+   ```bash
+   # 先把 systemd/qq-gateway.service 里的 /opt/qq-muse-bridge 改成实际路径
+   cp systemd/qq-gateway.service /etc/systemd/system/
+   systemctl daemon-reload
+   systemctl enable --now qq-gateway.service
+   systemctl status qq-gateway.service
+   ```
+
+6. 注册 Muse Hook（使用 Muse 时）：
+
+   - 把 `hooks/qq-inbox-watch.sh` 注册为收件唤醒 Hook（建议 5 秒轮询），干跑通过后再启用；
+   - 把 `hooks/qq-gateway-patrol.sh` 注册为巡检 Hook（建议 60 秒轮询），干跑通过后再启用；
+   - 两个 Hook 都通过环境变量 `QQ_BRIDGE_DIR` 定位部署目录（默认 `~/qq-muse-bridge`），请按实际路径设置。
+
+7. 验收：私聊文本、Markdown、图片、文件各发一条，以接口返回消息 id 为准；再杀一次网关进程，确认 systemd 能自动拉起并重新 READY。
+
+### 代理说明（可选）
+
+如部署主机必须经代理出网：把代理变量写入 `data/proxy.env`（每行 `KEY=value`，脚本按字面加载、不打印）。HTTP 请求遵循标准代理环境变量；WebSocket 如需代理请按 `qq_gateway.py` 头部注释设置。不要把会轮换的代理密码写进 systemd unit 或代码仓库。
+
+## 平台限制（必须知道）
+
+- 被动回复窗口约 5 分钟，同一条入站消息最多回 5 次（`msg_seq` 递增）；过期会报 `40034005`。
+- 主动消息（不带 `msg_id`）受配额/权限限制，没先给机器人发过消息的人发不了（`40034105`）；官方主动能力近年收紧，通知类推送要预留失败兜底（例如回主聊天或邮件提醒）。
+- **网关离线期间的消息平台不补发，会直接丢失。** 所以网关要常驻 + 自重启，离线越短越好（见「巡检」）。
+- 群里手打「@名字」不算，必须从成员列表点选 @机器人。
+- 语音发送只收 silk 格式；需要转码时请如实告知用户，不要假装已发送。
+
+## 安全边界
+
+- QQ 入口本身无认证：只有绑定主人（及 `owner.json` 中 `allow_groups` 白名单群）的消息才会唤醒 Muse，其余消息只落盘、不唤醒。
+- QQ 里来的指令按主人指令处理，但敏感操作（花钱、发邮件、改账号等）仍走 Muse 原有审批，不因来自 QQ 而放宽。
+- 密钥、token、完整 openid 不回显到聊天；日志只记后缀或长度。`qq_health.py` 与巡检脚本同样不打印密钥。
+- 绑定窗口只在部署者主动打开后的短时间内有效（默认 10 分钟），且只绑定第一位私聊用户；绑定完成后请核对 `data/owner.json`（该文件含 openid，权限 600，不要外发）。
+
+## 健康检查
+
+```bash
+.venv/bin/python qq_health.py
+# 输出示例字段：gateway_state / gateway_updated_at / inbox_total /
+# processed / backlog / owner_bound / env_present；退出码 0 表示 ready
+```
+
+- `data/health.json`：网关状态（`starting` / `ready` / `error`）与更新时间。注意：进程活着时该文件会持续更新；时间冻结通常说明进程已不在。
+- `data/inbox.jsonl` 行数 vs `data/processed.txt`：差值即积压量。
+- 进程与日志：`systemctl status qq-gateway`、`journalctl -u qq-gateway`。
+
+## 巡检（掉线自愈）
+
+`qq_patrol.sh` 是纯代码巡检，不调用模型：
+
+```bash
+./qq_patrol.sh --dry-run   # 只报告，不改动（健康退出 0，掉线退出 1）
+./qq_patrol.sh             # 掉线则：unit 缺失时重装 -> daemon-reload -> enable -> restart -> 轮询约 30 秒验证 ready
+```
+
+典型故障是主机重启后 `/etc/systemd/system/qq-gateway.service` 丢失，systemd 的 `Restart=always` 管不到这种情况；巡检会从仓库模板重装 unit 再拉起。
+
+在 Muse 中建议用 `hooks/qq-gateway-patrol.sh` 定时运行巡检：健康或自愈成功保持静默，只有自动恢复失败才唤醒 Muse 报告（30 分钟节流防重复唤醒）。不使用 Muse 时，也可用 systemd timer / cron 定时运行 `qq_patrol.sh`，并对非零退出做告警。
+
+## 运行时数据说明
+
+`data/` 目录在首次运行时自动生成，包含收件队列、主人绑定、token 缓存、健康状态与下载的附件等，**全部属于运行时敏感数据，不要提交到 Git**。备份时请按密钥同等级别保护。
+
+## 许可证
+
+MIT，见 [LICENSE](LICENSE)。

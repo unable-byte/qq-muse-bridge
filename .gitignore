@@ -1,0 +1,30 @@
+# Credentials and runtime data — never commit
+.env
+.env.*
+!.env.example
+data/
+*.env
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Token / session caches (also under data/, listed for safety)
+token_cache.json
+owner.json
+proxy.env
+health.json
+inbox.jsonl
+processed.txt
+pending_reply.json
+ack_state.json
+metrics.jsonl
+bind_window.txt
+inbox_media/
+
+# OS / editor
+.DS_Store
+*.swp
+*~

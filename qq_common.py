@@ -1,0 +1,268 @@
+"""QQ official bot bridge - shared helpers (original implementation).
+
+Official route only: QQ Open Platform (q.qq.com) bot, AppID/AppSecret ->
+access_token (7200s) -> WebSocket gateway + REST send.
+No personal-account protocol, no impersonation.
+
+Credential handling: this module reads QQ_APP_ID / QQ_APP_SECRET from
+environment variables injected by the service manager. It never prints
+secrets. See README.md for the approved storage discussion.
+"""
+from __future__ import annotations
+
+import json
+import os
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+TOKEN_URL = "https://bots.qq.com/app/getAppAccessToken"
+DEFAULT_API_BASE = "https://api.bot.qq.com"  # unified domain; legacy: https://api.sgroup.qq.com
+INTENTS_GROUP_AND_C2C = 1 << 25  # GROUP_AND_C2C_EVENT: C2C_MESSAGE_CREATE + GROUP_AT_MESSAGE_CREATE
+
+BASE_DIR = Path(__file__).resolve().parent
+DATA_DIR = Path(os.environ.get("QQ_BRIDGE_DATA_DIR", str(BASE_DIR / "data")))
+
+
+def _load_proxy_file() -> None:
+    """Load proxy vars literally (no shell expansion).
+
+    Shell `source .env` mangles proxy passwords containing `$` etc. and
+    systemd does not inherit the shell proxy env, so the daemon reads
+    proxy.env itself. Values are never printed.
+    """
+    path = Path(os.environ.get("QQ_PROXY_FILE", str(DATA_DIR / "proxy.env")))
+    try:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                v = v[1:-1]
+            if k.lower().endswith("proxy"):
+                os.environ[k] = v
+    except Exception:
+        pass
+
+
+_load_proxy_file()
+
+
+def _load_env_file() -> None:
+    """Fill missing QQ_* vars from the local .env literally (no shell).
+
+    Workers spawned by the hook do not inherit the systemd EnvironmentFile,
+    so qq_send.py used to fail with "QQ_APP_ID is not set" and waste a
+    retry. Loading here makes every CLI work standalone. Existing env
+    values win (setdefault); values are never printed.
+    """
+    path = Path(os.environ.get("QQ_ENV_FILE", str(BASE_DIR / ".env")))
+    try:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                v = v[1:-1]
+            if k.startswith("QQ_"):
+                os.environ.setdefault(k, v)
+    except Exception:
+        pass
+
+
+_load_env_file()
+INBOX_PATH = DATA_DIR / "inbox.jsonl"
+MEDIA_DIR = DATA_DIR / "inbox_media"
+OWNER_PATH = DATA_DIR / "owner.json"
+PROCESSED_PATH = DATA_DIR / "processed.txt"
+HEALTH_PATH = DATA_DIR / "health.json"
+TOKEN_CACHE_PATH = DATA_DIR / "token_cache.json"
+ACK_STATE_PATH = DATA_DIR / "ack_state.json"
+METRICS_PATH = DATA_DIR / "metrics.jsonl"
+
+
+def _env(name: str, default: str = "") -> str:
+    return os.environ.get(name, default).strip()
+
+
+def app_id() -> str:
+    v = _env("QQ_APP_ID")
+    if not v:
+        raise RuntimeError("QQ_APP_ID is not set")
+    return v
+
+
+def app_secret() -> str:
+    v = _env("QQ_APP_SECRET")
+    if not v:
+        raise RuntimeError("QQ_APP_SECRET is not set")
+    return v
+
+
+def api_base() -> str:
+    return _env("QQ_API_BASE", DEFAULT_API_BASE).rstrip("/")
+
+
+def _http_json(method: str, url: str, body: dict | None = None, headers: dict | None = None, timeout: float = 20.0) -> dict:
+    # Use requests: urllib can fail with 407 behind an authenticated
+    # egress proxy; requests handles proxy auth correctly.
+    import requests
+
+    hdrs = {"Content-Type": "application/json", **(headers or {})}
+    resp = requests.request(method, url, json=body, headers=hdrs, timeout=timeout)
+    raw = resp.text or ""
+    try:
+        data = json.loads(raw) if raw.strip() else {}
+    except json.JSONDecodeError:
+        data = {"raw": raw[:500]}
+    if resp.status_code >= 400 and isinstance(data, dict) and "status_code" not in data:
+        data["status_code"] = resp.status_code
+    return data if isinstance(data, dict) else {"data": data}
+
+
+def _load_token_cache() -> dict:
+    try:
+        return json.loads(TOKEN_CACHE_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _save_token_cache(token: str, expires_at: float) -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = TOKEN_CACHE_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"access_token": token, "expires_at": expires_at}), encoding="utf-8")
+    tmp.replace(TOKEN_CACHE_PATH)
+    try:
+        os.chmod(TOKEN_CACHE_PATH, 0o600)
+    except Exception:
+        pass
+
+
+def get_access_token(force_refresh: bool = False) -> str:
+    """Return a valid access_token, refreshing 60s before expiry. One retry on timeout."""
+    now = time.time()
+    if not force_refresh:
+        cache = _load_token_cache()
+        tok = cache.get("access_token", "")
+        exp = float(cache.get("expires_at", 0) or 0)
+        if tok and exp - now > 60:
+            return tok
+    payload = {"appId": app_id(), "clientSecret": app_secret()}
+    last_err: Exception | None = None
+    for _ in range(2):
+        try:
+            data = _http_json("POST", TOKEN_URL, payload, timeout=20.0)
+            break
+        except Exception as e:  # noqa: BLE001 - retry once per spec
+            last_err = e
+            data = {}
+    else:
+        raise RuntimeError(f"token request failed: {last_err}")
+    tok = data.get("access_token", "")
+    if not tok:
+        # Do not log secret; surface platform code/message only.
+        raise RuntimeError(f"token response missing access_token: code={data.get('code')} message={data.get('message')}")
+    expires_in = int(data.get("expires_in", 7200) or 7200)
+    _save_token_cache(tok, now + expires_in)
+    return tok
+
+
+def auth_headers(token: str | None = None) -> dict:
+    tok = token or get_access_token()
+    return {"Authorization": f"QQBot {tok}", "X-Union-Appid": app_id()}
+
+
+def api_get(path: str) -> dict:
+    return _http_json("GET", f"{api_base()}{path}", None, auth_headers())
+
+
+def api_post(path: str, body: dict) -> dict:
+    return _http_json("POST", f"{api_base()}{path}", body, auth_headers())
+
+
+def get_gateway_url() -> str:
+    # Prefer /gateway/bot (new), fall back to /gateway (legacy docs).
+    for path in ("/gateway/bot", "/gateway"):
+        try:
+            data = api_get(path)
+            url = data.get("url", "")
+            if url:
+                return url
+        except Exception:
+            continue
+    raise RuntimeError("could not obtain gateway url")
+
+
+def load_owner() -> dict:
+    try:
+        return json.loads(OWNER_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def save_owner(owner: dict) -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = OWNER_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(owner, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(OWNER_PATH)
+    try:
+        os.chmod(OWNER_PATH, 0o600)
+    except Exception:
+        pass
+
+
+def send_text(kind: str, target: str, content: str, msg_id: str = "", msg_seq: int = 1,
+              markdown: bool = False) -> dict:
+    """Send a text/markdown message directly (code path, no agent)."""
+    path = f"/v2/users/{target}/messages" if kind == "c2c" else f"/v2/groups/{target}/messages"
+    body: dict = {"msg_type": 2 if markdown else 0, "content": content, "msg_seq": msg_seq}
+    if markdown:
+        body["markdown"] = {"content": content}
+    if msg_id:
+        body["msg_id"] = msg_id
+    return api_post(path, body)
+
+
+def load_ack_state() -> dict:
+    try:
+        return json.loads(ACK_STATE_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def record_ack(msg_id: str, conv_key: str) -> None:
+    """Remember that code already acked this msg_id with seq=1."""
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    state = load_ack_state()
+    state[msg_id] = {"seq": 1, "conv": conv_key, "at": time.time()}
+    # Keep the file small: drop entries older than a day.
+    cutoff = time.time() - 86400
+    state = {k: v for k, v in state.items() if float(v.get("at", 0)) > cutoff}
+    tmp = ACK_STATE_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state), encoding="utf-8")
+    tmp.replace(ACK_STATE_PATH)
+    try:
+        os.chmod(ACK_STATE_PATH, 0o600)
+    except Exception:
+        pass
+
+
+def next_seq_for(msg_id: str) -> int:
+    """Agent reply seq: 2 if code already acked seq=1 for this msg_id."""
+    return 2 if msg_id and msg_id in load_ack_state() else 1
+
+
+def write_health(state: dict) -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    state = dict(state)
+    state["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    tmp = HEALTH_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(HEALTH_PATH)

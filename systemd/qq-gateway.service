@@ -1,0 +1,27 @@
+# QQ gateway systemd unit (template).
+# IMPORTANT: replace every /opt/qq-muse-bridge below with your actual
+# deployment path before installing. Install to
+# /etc/systemd/system/qq-gateway.service, then:
+#   systemctl daemon-reload && systemctl enable --now qq-gateway.service
+[Unit]
+Description=QQ official bot gateway for Muse
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/qq-muse-bridge
+# QQ credentials only (chmod 600, outside git). Do NOT put AppSecret
+# directly in this unit file.
+EnvironmentFile=/opt/qq-muse-bridge/.env
+# Proxy (optional): if your host must egress via a proxy, put the proxy
+# variables in data/proxy.env (see README); the daemon loads that file
+# itself. Never persist rotating proxy passwords in this unit file.
+ExecStart=/opt/qq-muse-bridge/.venv/bin/python /opt/qq-muse-bridge/qq_gateway.py
+Restart=always
+RestartSec=5
+TimeoutStopSec=15
+KillMode=control-group
+
+[Install]
+WantedBy=default.target

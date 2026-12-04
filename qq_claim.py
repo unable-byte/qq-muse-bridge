@@ -1,0 +1,88 @@
+#!/usr/bin/env python3
+"""Fast-path claim for the QQ hook worker (original implementation).
+
+Atomically (flock) takes ownership of all unprocessed inbox lines:
+writes pending_reply.json with the wake=true records and prints them as
+JSON for the worker to answer. The watermark (processed.txt) is only
+advanced by qq_reply.py after a successful send, so a crashed worker
+never loses a message: a stale pending file (>=180s) is reclaimable.
+
+Exit codes: 0 = claimed / nothing to do, 2 = another worker is on it.
+Secrets are never printed; openids/message ids are printed only to the
+worker's stdout (needed to reply) and must not be echoed in reports.
+"""
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from qq_common import DATA_DIR, INBOX_PATH, PROCESSED_PATH  # noqa: E402
+
+PENDING_PATH = DATA_DIR / "pending_reply.json"
+LOCK_PATH = DATA_DIR / "claim.lock"
+STALE_SECS = 180
+
+
+def _read_processed() -> int:
+    try:
+        return int(PROCESSED_PATH.read_text(encoding="utf-8").strip() or 0)
+    except Exception:
+        return 0
+
+
+def main() -> int:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    with open(LOCK_PATH, "w", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if PENDING_PATH.exists():
+            try:
+                pending = json.loads(PENDING_PATH.read_text(encoding="utf-8"))
+                age = time.time() - float(pending.get("claimed_at", 0))
+            except Exception:
+                age = STALE_SECS + 1
+            if age < STALE_SECS:
+                print(json.dumps({"status": "already_claimed", "age_secs": round(age)}))
+                return 2
+        lines = []
+        if INBOX_PATH.exists():
+            lines = INBOX_PATH.read_text(encoding="utf-8").splitlines()
+        processed = _read_processed()
+        if len(lines) <= processed:
+            print(json.dumps({"status": "empty", "total": len(lines), "processed": processed}))
+            return 0
+        records = []
+        for line in lines[processed:]:
+            try:
+                rec = json.loads(line)
+            except Exception:
+                continue
+            if rec.get("wake"):
+                records.append(rec)
+        if not records:
+            # Only non-wake lines: advance watermark, nothing to answer.
+            PROCESSED_PATH.write_text(str(len(lines)), encoding="utf-8")
+            print(json.dumps({"status": "no_wake", "total": len(lines)}))
+            return 0
+        pending = {
+            "claimed_at": time.time(),
+            "through_line": len(lines),
+            "records": records,
+        }
+        tmp = PENDING_PATH.with_suffix(".tmp")
+        tmp.write_text(json.dumps(pending, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(PENDING_PATH)
+        try:
+            os.chmod(PENDING_PATH, 0o600)
+        except Exception:
+            pass
+        print(json.dumps({"status": "claimed", "count": len(records), "records": records}, ensure_ascii=False))
+        return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
