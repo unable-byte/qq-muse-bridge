@@ -6,6 +6,15 @@
 
 > 本仓库只包含桥接代码与部署模板，不包含任何真实凭据、token、openid 或运行时数据。凭据请按下方说明自行申请并存放在本机，不要提交到 Git。
 
+## 本次更新（见 PATCH_NOTES.md）
+
+- 网关断线重连先试 Resume（op 6），失败再重新 Identify。
+- 回复发送全程持锁，`40054005` 视为已发出、`40034005` 视为窗口过期不再死重试。
+- ack 序号只在 300 秒被动窗口内有效，过期不再逼出错误的 seq 2。
+- 巡检先查网关进程（PID 文件 / pgrep），不再把正常运行的 nohup 网关误判为掉线、再装一个 systemd 单元起第二个网关。
+- 新增 `qq_restart.sh`：只按 `data/gateway.pid` 杀进程，网关启动时写该文件；不要用 `pkill -f qq_gateway.py`。
+- 附件记录不再保存 QQ CDN 下载链接（带 fileid/rkey/token/sign 临时凭证），mime 按文件名回退，收/发文件超过 50 MB 直接拒绝并说明原因。
+
 ## 架构
 
 ```
@@ -22,14 +31,15 @@ QQ 私聊 / 群 @机器人
 
 | 文件 | 作用 |
 | --- | --- |
-| `qq_gateway.py` | 常驻网关：换 token、连 WebSocket、收消息落盘、写健康状态 |
+| `qq_gateway.py` | 常驻网关：换 token、连 WebSocket、收消息落盘、写健康状态，断线先 Resume |
 | `qq_common.py` | 共享逻辑：token 缓存、REST 发送、owner/健康状态读写 |
 | `qq_claim.py` | 原子认领待回消息（防重复唤醒、连发合并） |
-| `qq_reply.py` | 发送 Muse 的正式回复（按会话合并、msg_seq 协调、失败重试） |
-| `qq_send.py` | 独立发送工具（文本/Markdown/图片/文件） |
+| `qq_reply.py` | 发送 Muse 的正式回复（按会话合并、msg_seq 协调、发送全程持锁、失败分类处理） |
+| `qq_send.py` | 独立发送工具（文本/Markdown/图片/文件，上传前校验文件） |
 | `qq_bind.py` | 打开主人绑定窗口 |
 | `qq_health.py` | 健康检查（网关状态、积压、绑定状态，不打印密钥） |
-| `qq_patrol.sh` | 代码巡检：掉线自动重装 unit 并重启验证，成功静默、失败退出 1 |
+| `qq_patrol.sh` | 代码巡检：先查网关进程，掉线再按部署方式（systemd 或 nohup）重启验证 |
+| `qq_restart.sh` | 安全重启网关：只按 PID 文件杀进程，再启动并验证 ready |
 | `hooks/qq-inbox-watch.sh` | Muse Hook：有未处理的主人消息才唤醒 Muse |
 | `hooks/qq-gateway-patrol.sh` | Muse Hook：定时跑巡检，自愈成功静默、失败才唤醒报告 |
 | `systemd/qq-gateway.service` | systemd 常驻服务模板（需按实际路径修改） |
@@ -90,7 +100,7 @@ QQ 鉴权是 AppID + AppSecret 双密钥，在请求体里换 access_token。本
    # 10 分钟内用你的 QQ 给机器人发第一条私聊，网关自动绑定该用户为唯一主人
    ```
 
-5. 安装 systemd 常驻服务：
+5. 安装 systemd 常驻服务（可选，见「巡检」说明）：
 
    ```bash
    # 先把 systemd/qq-gateway.service 里的 /opt/qq-muse-bridge 改成实际路径
@@ -100,13 +110,15 @@ QQ 鉴权是 AppID + AppSecret 双密钥，在请求体里换 access_token。本
    systemctl status qq-gateway.service
    ```
 
+   如果用 nohup 方式运行网关，不要同时装 systemd 单元：两者会起两个网关进程，收件和回复都会重复。选一种常驻方式，并让巡检按该方式重启。
+
 6. 注册 Muse Hook（使用 Muse 时）：
 
    - 把 `hooks/qq-inbox-watch.sh` 注册为收件唤醒 Hook（建议 5 秒轮询），干跑通过后再启用；
    - 把 `hooks/qq-gateway-patrol.sh` 注册为巡检 Hook（建议 60 秒轮询），干跑通过后再启用；
    - 两个 Hook 都通过环境变量 `QQ_BRIDGE_DIR` 定位部署目录（默认 `~/qq-muse-bridge`），请按实际路径设置。
 
-7. 验收：私聊文本、Markdown、图片、文件各发一条，以接口返回消息 id 为准；再杀一次网关进程，确认 systemd 能自动拉起并重新 READY。
+7. 验收：私聊文本、Markdown、图片、文件各发一条，以接口返回消息 id 为准；再杀一次网关进程，确认巡检/常驻方式能自动拉起并重新 READY。重启网关请用 `./qq_restart.sh`，不要用 `pkill -f qq_gateway.py`（该模式会匹配到执行它的 shell 自身）。
 
 ### 代理说明（可选）
 
@@ -114,17 +126,29 @@ QQ 鉴权是 AppID + AppSecret 双密钥，在请求体里换 access_token。本
 
 ## 平台限制（必须知道）
 
-- 被动回复窗口约 5 分钟，同一条入站消息最多回 5 次（`msg_seq` 递增）；过期会报 `40034005`。
-- 主动消息（不带 `msg_id`）受配额/权限限制，没先给机器人发过消息的人发不了（`40034105`）；官方主动能力近年收紧，通知类推送要预留失败兜底（例如回主聊天或邮件提醒）。
-- **网关离线期间的消息平台不补发，会直接丢失。** 所以网关要常驻 + 自重启，离线越短越好（见「巡检」）。
+- 被动回复窗口约 5 分钟，同一条入站消息最多回 5 次（`msg_seq` 递增）；过期会报 `40034005`，本仓库的回复脚本会把过期当作已处理，不再死重试。
+- 同一条消息的 `msg_seq` 已用过会报 `40054005`；回复脚本会把这种情况当作已经发出，不再重复发。
+- 主动消息（不带 `msg_id`）受配额/权限限制，没先给机器人发过消息的人发不了（`40034105`）；官方主动能力近年收紧，通知类推送要预留失败兜底（例如回主聊天或邮件提醒）。主动消息的月度额度未在本次实测中核实，不要按固定数字做承诺。
+- **网关离线期间的消息平台不补发，会直接丢失。** 所以网关要常驻 + 自重启，离线越短越好（见「巡检」）。断线重连现在先试 Resume（op 6），失败再重新 Identify。
 - 群里手打「@名字」不算，必须从成员列表点选 @机器人。
 - 语音发送只收 silk 格式；需要转码时请如实告知用户，不要假装已发送。
+
+## 实测状态（本次验证，2026-12-05）
+
+以下是在另一台同架构部署上的实测结果，供参考，换环境请自己再跑一遍验收：
+
+- 文本私聊收发：通过，12 条消息全部处理，积压 0；复杂回复延迟约 13–110 秒（主要是唤醒 Muse 并生成回复的时间），简单问候由代码直回约 2–4 秒。
+- 发图片、发文件：通过（200×120 测试图、164 字节测试文件，接口均返回消息 id）。
+- 收图片：通过（376 KB PNG，经代理一次下载成功，本地可查看）。
+- 收文件：尚未验证（实测时对方只发了图片，没发文件）。
+- 视频收发、语音发送、群聊媒体、大文件：尚未验证。
+- 附件记录不再保存 QQ CDN 下载链接，只保留文件名/mime/大小/本地路径/下载路由与次数。
 
 ## 安全边界
 
 - QQ 入口本身无认证：只有绑定主人（及 `owner.json` 中 `allow_groups` 白名单群）的消息才会唤醒 Muse，其余消息只落盘、不唤醒。
 - QQ 里来的指令按主人指令处理，但敏感操作（花钱、发邮件、改账号等）仍走 Muse 原有审批，不因来自 QQ 而放宽。
-- 密钥、token、完整 openid 不回显到聊天；日志只记后缀或长度。`qq_health.py` 与巡检脚本同样不打印密钥。
+- 密钥、token、完整 openid 不回显到聊天；日志只记后缀或长度。`qq_health.py` 与巡检脚本同样不打印密钥。附件的 QQ CDN 链接（带 fileid/rkey/token/sign）不再写入 `inbox.jsonl`。
 - 绑定窗口只在部署者主动打开后的短时间内有效（默认 10 分钟），且只绑定第一位私聊用户；绑定完成后请核对 `data/owner.json`（该文件含 openid，权限 600，不要外发）。
 
 ## 健康检查
@@ -137,7 +161,7 @@ QQ 鉴权是 AppID + AppSecret 双密钥，在请求体里换 access_token。本
 
 - `data/health.json`：网关状态（`starting` / `ready` / `error`）与更新时间。注意：进程活着时该文件会持续更新；时间冻结通常说明进程已不在。
 - `data/inbox.jsonl` 行数 vs `data/processed.txt`：差值即积压量。
-- 进程与日志：`systemctl status qq-gateway`、`journalctl -u qq-gateway`。
+- 进程与日志：`systemctl status qq-gateway`（systemd 部署时）、`ps` 查 `data/gateway.pid`（nohup 部署时）、`journalctl -u qq-gateway`。
 
 ## 巡检（掉线自愈）
 
@@ -145,12 +169,19 @@ QQ 鉴权是 AppID + AppSecret 双密钥，在请求体里换 access_token。本
 
 ```bash
 ./qq_patrol.sh --dry-run   # 只报告，不改动（健康退出 0，掉线退出 1）
-./qq_patrol.sh             # 掉线则：unit 缺失时重装 -> daemon-reload -> enable -> restart -> 轮询约 30 秒验证 ready
+./qq_patrol.sh             # 掉线则按部署方式重启 -> 轮询约 30 秒验证 ready
 ```
 
-典型故障是主机重启后 `/etc/systemd/system/qq-gateway.service` 丢失，systemd 的 `Restart=always` 管不到这种情况；巡检会从仓库模板重装 unit 再拉起。
+巡检先查网关进程（PID 文件，没有则用 pgrep），健康且进程在即为正常；掉线时，如果 systemd 单元已安装就重启服务，否则用 nohup 重新拉起。不要在 nohup 网关活着时装 systemd 单元，那会起第二个网关。
 
 在 Muse 中建议用 `hooks/qq-gateway-patrol.sh` 定时运行巡检：健康或自愈成功保持静默，只有自动恢复失败才唤醒 Muse 报告（30 分钟节流防重复唤醒）。不使用 Muse 时，也可用 systemd timer / cron 定时运行 `qq_patrol.sh`，并对非零退出做告警。
+
+重启网关：
+
+```bash
+./qq_restart.sh --dry-run   # 只报告将杀哪个 PID
+./qq_restart.sh             # 按 PID 文件停旧进程，启动新进程并验证 ready
+```
 
 ## 运行时数据说明
 

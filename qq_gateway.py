@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""QQ official bot WebSocket gateway daemon (original implementation).
+"""QQ official bot WebSocket gateway daemon.
 
 Flow: access_token -> gateway url -> WS Hello(op10) -> Identify(op2,
-intents=1<<25) -> Ready -> heartbeat(op1) + dispatch(op0). Reconnect with
-Resume(op6, session_id+seq); close 4009 means re-Identify in-process.
-Messages received while this process is offline are NOT replayed by the
-platform, so run it as a supervised always-on service.
+intents=1<<25) -> Ready -> heartbeat(op1) + dispatch(op0). Reconnect
+tries Resume(op6, session_id+seq) first; if the server rejects the
+session (op 9 / invalid session) the next attempt falls back to a
+fresh Identify. Messages received while this process is offline are
+NOT replayed by the platform, so run it as a supervised always-on
+service.
 
 Each C2C / group event is appended as one JSON line to inbox.jsonl.
 Attachments are downloaded immediately (URLs expire). Only the bound
@@ -17,12 +19,24 @@ sender becomes the owner (mirrors the WeChat bridge's 10-minute bind).
 Run:  QQ_APP_ID=... QQ_APP_SECRET=... python3 qq_gateway.py
 Proxy: honours https_proxy for HTTP; for WS, set QQ_WS_PROXY explicitly
 if your egress requires it (websockets proxy support varies by version).
+
+Changes in this patch (see PATCH_NOTES.md):
+- Resume (op 6) on reconnect, with fresh-Identify fallback.
+- The daemon writes data/gateway.pid on startup (qq_restart.sh uses it).
+- Attachment records no longer store the QQ CDN download URL
+  (fileid/rkey/token/sign are temporary credentials); only
+  url_present + filename/mime/size/local_path/route/attempts are kept.
+- Mime falls back to the filename extension when content_type is
+  generic ("file" / empty / octet-stream).
+- Attachment downloads abort above 50 MB instead of filling the disk.
 """
 from __future__ import annotations
 
 import asyncio
 import json
+import mimetypes
 import os
+import re
 import sys
 import time
 import urllib.request
@@ -47,12 +61,18 @@ from qq_common import (  # noqa: E402
 import websockets  # noqa: E402
 
 BIND_WINDOW_PATH = DATA_DIR / "bind_window.txt"
+PID_PATH = DATA_DIR / "gateway.pid"
 WATCHED_EVENTS = {"C2C_MESSAGE_CREATE", "GROUP_AT_MESSAGE_CREATE", "GROUP_MESSAGE_CREATE"}
 
-# Code-first fast path (owner directive: code does mechanics, agent thinks).
-# Deterministic ping messages are answered by code instantly, no agent wake.
-# No auto-ack: owner said meaningless "收到" replies are unnecessary; only
-# overall reply speed matters.
+# Streaming cap for one attachment download. Above this, abort honestly
+# instead of filling the disk; QQ images/files in normal use are far
+# smaller. This is a safety cap, not a verified platform limit.
+MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024
+
+# Code-first fast path: deterministic ping messages are answered by code
+# instantly, no agent wake.
+# No auto-ack: meaningless "收到" replies are unnecessary; only overall
+# reply speed matters.
 PING_WORDS = {"测速", "ping", "Ping", "PING", "测试速度"}
 
 
@@ -86,8 +106,6 @@ def bind_window_active() -> bool:
 
 def _redact_download_error(err: Exception, url: str) -> str:
     """Error text safe to store: never keep the attachment URL/fileid."""
-    import re
-
     text = f"{type(err).__name__}: {err}"
     if url:
         text = text.replace(url, "[attachment-url]")
@@ -98,17 +116,15 @@ def _redact_download_error(err: Exception, url: str) -> str:
     return text[:200]
 
 
-def download_attachment(url: str, name_hint: str) -> tuple[str, str, int]:
-    """Download one attachment; return (local_path, route, attempts).
+def download_attachment(url: str, name_hint: str) -> tuple[str, str, int, int]:
+    """Download one attachment; return (local_path, route, attempts, bytes).
 
     Routes (official-bot attachment URLs are plain HTTPS GETs, cf. botpy /
-    botgo SDKs): egress proxy from proxy.env first (this VM must egress via
-    egress proxy; direct TLS to the CDN fails here), then one direct
+    botgo SDKs): egress proxy from proxy.env first, then one direct
     attempt as a fallback for deployments with direct egress. Bounded
-    per-attempt timeouts + backoff so a dead CDN fails over to the hook
-    worker's browser route instead of stalling the inbox for minutes.
-    On failure the caller keeps the URL + redacted reason in the inbox
-    record for that browser fallback (URLs expire: worker must be quick).
+    per-attempt timeouts + backoff so a dead CDN fails over instead of
+    stalling the inbox for minutes. Downloads over MAX_DOWNLOAD_BYTES
+    are aborted and the partial file is cleaned up.
     """
     MEDIA_DIR.mkdir(parents=True, exist_ok=True)
     safe = "".join(c for c in name_hint if c.isalnum() or c in "._-") or "attachment"
@@ -135,13 +151,16 @@ def download_attachment(url: str, name_hint: str) -> tuple[str, str, int]:
                 with part.open("wb") as f:
                     for chunk in resp.iter_content(chunk_size=65536):
                         if chunk:
-                            f.write(chunk)
                             size += len(chunk)
+                            if size > MAX_DOWNLOAD_BYTES:
+                                raise RuntimeError(
+                                    f"attachment over {MAX_DOWNLOAD_BYTES} bytes, aborted")
+                            f.write(chunk)
             if size <= 0:
                 raise RuntimeError("empty download")
             part.replace(dest)
             log(f"attachment downloaded route={route} attempt={idx} bytes={size}")
-            return str(dest), route, idx
+            return str(dest), route, idx, size
         except Exception as e:  # noqa: BLE001
             last_err = e
             part.unlink(missing_ok=True)
@@ -163,19 +182,44 @@ def handle_event(event_type: str, d: dict) -> None:
     attachments = []
     for att in d.get("attachments") or []:
         entry = dict(att)
-        url = att.get("url", "")
+        # Never store the download URL: QQ CDN URLs carry temporary
+        # credentials (fileid/rkey/token/sign) in the query string.
+        # Keep only the fact that a URL was present, plus metadata.
+        url = entry.pop("url", "") or ""
+        entry["url_present"] = bool(url)
+        filename = att.get("filename", "") or "file"
+        entry["filename"] = filename
+        # QQ sometimes sends a generic content_type like "file"; in that
+        # case fall back to the filename extension, so a .png is recorded
+        # as image/png instead of "file".
+        ctype = (att.get("content_type", "") or "").strip().lower()
+        if ctype in ("", "file", "application/octet-stream"):
+            ctype = ""
+        entry["mime"] = ctype or mimetypes.guess_type(filename)[0] or ""
+        if att.get("size"):
+            try:
+                entry["size"] = int(att["size"])
+            except Exception:
+                pass
         if url:
             try:
-                local_path, route, attempts = download_attachment(url, att.get("filename", "file"))
+                local_path, route, attempts, size = download_attachment(url, filename)
                 entry["local_path"] = local_path
                 entry["download_route"] = route
                 entry["download_attempts"] = attempts
+                entry["size"] = size
+                try:
+                    entry["size"] = Path(local_path).stat().st_size
+                except Exception:
+                    pass
             except Exception as e:  # noqa: BLE001
-                # Keep att["url"] (already in entry) + redacted reason so the
-                # hook worker can retry via the browser route before expiry.
+                # No URL is stored (see above); keep only the redacted
+                # reason so a worker can note the failure honestly.
                 entry["download_error"] = str(e)[:200]
                 entry["download_attempts"] = 3
                 entry["download_failed_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        else:
+            entry["download_error"] = "no url in attachment"
         attachments.append(entry)
 
     owner = load_owner()
@@ -225,11 +269,15 @@ def handle_event(event_type: str, d: dict) -> None:
     log(f"{event_type} wake={wake} len={len(content)}")
 
 
-async def run_session() -> None:
+async def run_session(session_id: str, last_seq: int | None) -> tuple[str, int | None]:
+    """One WebSocket session. Returns (session_id, last_seq) for resume.
+
+    Resume (op 6) is tried first when a previous session_id exists; if
+    the server rejects it (op 9 / invalid session) the caller clears
+    session_id and the next attempt does a fresh Identify (op 2).
+    """
     token = get_access_token()
     url = get_gateway_url()
-    session_id = ""
-    last_seq: int | None = None
     heartbeat_interval = 30.0
 
     proxy = os.environ.get("https_proxy") or os.environ.get("HTTPS_PROXY") or None
@@ -237,15 +285,22 @@ async def run_session() -> None:
         hello = json.loads(await ws.recv())
         if hello.get("op") == 10:
             heartbeat_interval = float((hello.get("d") or {}).get("heartbeat_interval", 30000)) / 1000.0
-        await ws.send(json.dumps({
-            "op": 2,
-            "d": {
-                "token": f"QQBot {token}",
-                "intents": INTENTS_GROUP_AND_C2C,
-                "shard": [0, 1],
-                "properties": {"$os": "linux", "$browser": "qq-muse-bridge", "$device": "qq-muse-bridge"},
-            },
-        }))
+
+        if session_id:
+            await ws.send(json.dumps({
+                "op": 6,
+                "d": {"token": f"QQBot {token}", "session_id": session_id, "seq": last_seq},
+            }))
+        else:
+            await ws.send(json.dumps({
+                "op": 2,
+                "d": {
+                    "token": f"QQBot {token}",
+                    "intents": INTENTS_GROUP_AND_C2C,
+                    "shard": [0, 1],
+                    "properties": {"$os": "linux", "$browser": "qq-muse-bridge", "$device": "qq-muse-bridge"},
+                },
+            }))
 
         async def heartbeat() -> None:
             while True:
@@ -285,17 +340,23 @@ async def run_session() -> None:
                     break
         finally:
             hb.cancel()
-    # Returning here triggers outer reconnect loop (fresh Identify).
-    # Resume (op 6) with session_id+seq can be added once live-tested;
-    # fresh Identify is the safe default and matches the 4009 guidance.
+    return session_id, last_seq
 
 
 async def main() -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    MEDIA_DIR.mkdir(parents=True, exist_ok=True)
+    # PID file: the safe way to find/kill this daemon. Never use
+    # `pkill -f qq_gateway.py` — that pattern matches the shell that
+    # runs it and kills the caller too.
+    PID_PATH.write_text(str(os.getpid()), encoding="utf-8")
     write_health({"state": "starting"})
     backoff = 2.0
+    session_id = ""
+    last_seq: int | None = None
     while True:
         try:
-            await run_session()
+            session_id, last_seq = await run_session(session_id, last_seq)
             backoff = 2.0
         except Exception as e:  # noqa: BLE001 - daemon must survive
             log(f"gateway error: {type(e).__name__}: {str(e)[:300]}")

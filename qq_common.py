@@ -1,4 +1,4 @@
-"""QQ official bot bridge - shared helpers (original implementation).
+"""QQ official bot bridge - shared helpers.
 
 Official route only: QQ Open Platform (q.qq.com) bot, AppID/AppSecret ->
 access_token (7200s) -> WebSocket gateway + REST send.
@@ -7,6 +7,10 @@ No personal-account protocol, no impersonation.
 Credential handling: this module reads QQ_APP_ID / QQ_APP_SECRET from
 environment variables injected by the service manager. It never prints
 secrets. See README.md for the approved storage discussion.
+
+Changes in this patch (see PATCH_NOTES.md):
+- ack_state now expires after 300s (the passive-reply window), not 24h.
+  A stale ack entry used to force seq 2 on a later, unrelated retry.
 """
 from __future__ import annotations
 
@@ -86,6 +90,11 @@ HEALTH_PATH = DATA_DIR / "health.json"
 TOKEN_CACHE_PATH = DATA_DIR / "token_cache.json"
 ACK_STATE_PATH = DATA_DIR / "ack_state.json"
 METRICS_PATH = DATA_DIR / "metrics.jsonl"
+
+# Passive replies only live ~5 minutes, so an ack older than that can
+# never affect a seq decision again. Pruning to the window (was 24h)
+# stops stale entries from forcing seq 2 on a later retry.
+ACK_TTL_SECS = 300
 
 
 def _env(name: str, default: str = "") -> str:
@@ -242,8 +251,9 @@ def record_ack(msg_id: str, conv_key: str) -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     state = load_ack_state()
     state[msg_id] = {"seq": 1, "conv": conv_key, "at": time.time()}
-    # Keep the file small: drop entries older than a day.
-    cutoff = time.time() - 86400
+    # Keep the file small and, more importantly, only within the
+    # passive window: an older ack can never affect a seq decision.
+    cutoff = time.time() - ACK_TTL_SECS
     state = {k: v for k, v in state.items() if float(v.get("at", 0)) > cutoff}
     tmp = ACK_STATE_PATH.with_suffix(".tmp")
     tmp.write_text(json.dumps(state), encoding="utf-8")
@@ -255,8 +265,15 @@ def record_ack(msg_id: str, conv_key: str) -> None:
 
 
 def next_seq_for(msg_id: str) -> int:
-    """Agent reply seq: 2 if code already acked seq=1 for this msg_id."""
-    return 2 if msg_id and msg_id in load_ack_state() else 1
+    """Agent reply seq: 2 if code acked seq=1 for this msg_id, within the window."""
+    if not msg_id:
+        return 1
+    entry = load_ack_state().get(msg_id)
+    if not entry:
+        return 1
+    if time.time() - float(entry.get("at", 0) or 0) > ACK_TTL_SECS:
+        return 1
+    return 2
 
 
 def write_health(state: dict) -> None:
