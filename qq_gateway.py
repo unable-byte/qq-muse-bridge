@@ -38,8 +38,10 @@ import mimetypes
 import os
 import re
 import sys
+import threading
 import time
 import urllib.request
+import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -116,7 +118,7 @@ def _redact_download_error(err: Exception, url: str) -> str:
     return text[:200]
 
 
-def download_attachment(url: str, name_hint: str) -> tuple[str, str, int, int]:
+def download_attachment(url: str, name_hint: str, msg_id: str = "") -> tuple[str, str, int, int]:
     """Download one attachment; return (local_path, route, attempts, bytes).
 
     Routes (official-bot attachment URLs are plain HTTPS GETs, cf. botpy /
@@ -128,22 +130,27 @@ def download_attachment(url: str, name_hint: str) -> tuple[str, str, int, int]:
     """
     MEDIA_DIR.mkdir(parents=True, exist_ok=True)
     safe = "".join(c for c in name_hint if c.isalnum() or c in "._-") or "attachment"
-    dest = MEDIA_DIR / f"{int(time.time())}_{safe}"
+    # B3: the filename carries the message id (or a uuid), not just the
+    # second: two attachments with the same name in the same second
+    # used to collide on the same path and overwrite each other.
+    tag = (msg_id or "")[-8:] or uuid.uuid4().hex[:8]
+    dest = MEDIA_DIR / f"{int(time.time())}_{tag}_{safe}"
     part = dest.with_suffix(dest.suffix + ".part")
     import requests
 
-    # (route_name, session_kwargs, timeout)
+    # B7: proxy once, then direct. The old plan tried proxy twice with
+    # identical settings, wasting ~32s on a dead proxy before the
+    # direct fallback was even tried. One Session is reused across
+    # attempts instead of a fresh one per attempt.
     plan = [
-        ("proxy", {}, (10, 30)),
         ("proxy", {}, (10, 30)),
         ("direct", {"proxies": {"http": None, "https": None}}, (10, 15)),
     ]
+    sess = requests.Session()
     last_err: Exception | None = None
     for idx, (route, kwargs, timeout) in enumerate(plan, start=1):
         try:
-            sess = requests.Session()
-            if route == "direct":
-                sess.trust_env = False
+            sess.trust_env = route != "direct"
             with sess.get(url, headers={"User-Agent": "qq-muse-bridge/1.0", "Accept": "*/*"},
                           timeout=timeout, stream=True, **kwargs) as resp:
                 resp.raise_for_status()
@@ -171,6 +178,29 @@ def download_attachment(url: str, name_hint: str) -> tuple[str, str, int, int]:
     raise RuntimeError(_redact_download_error(last_err, url) if last_err else "download failed")
 
 
+# B3: bounded seen-set for platform redeliveries (msg_id -> expiry).
+# A redelivery used to re-send the ping reply and re-append the inbox
+# line. Guarded by a lock: handle_event runs in worker threads.
+_seen_lock = threading.Lock()
+_seen_ids: dict[str, float] = {}
+
+
+def _is_duplicate(msg_id: str) -> bool:
+    if not msg_id:
+        return False
+    now = time.time()
+    with _seen_lock:
+        for k in [k for k, v in _seen_ids.items() if v < now]:
+            del _seen_ids[k]
+        if msg_id in _seen_ids:
+            return True
+        if len(_seen_ids) >= 1000:
+            oldest = min(_seen_ids, key=_seen_ids.get)
+            del _seen_ids[oldest]
+        _seen_ids[msg_id] = now + 300  # TTL matches the passive window
+        return False
+
+
 def handle_event(event_type: str, d: dict) -> None:
     author = d.get("author") or {}
     user_openid = author.get("user_openid", "")
@@ -178,6 +208,9 @@ def handle_event(event_type: str, d: dict) -> None:
     group_openid = d.get("group_openid", "")
     content = d.get("content", "") or ""
     msg_id = d.get("id", "")
+    if _is_duplicate(msg_id):
+        log(f"duplicate event skipped id=...{msg_id[-8:]}")
+        return
 
     attachments = []
     for att in d.get("attachments") or []:
@@ -203,7 +236,7 @@ def handle_event(event_type: str, d: dict) -> None:
                 pass
         if url:
             try:
-                local_path, route, attempts, size = download_attachment(url, filename)
+                local_path, route, attempts, size = download_attachment(url, filename, msg_id)
                 entry["local_path"] = local_path
                 entry["download_route"] = route
                 entry["download_attempts"] = attempts
@@ -216,7 +249,7 @@ def handle_event(event_type: str, d: dict) -> None:
                 # No URL is stored (see above); keep only the redacted
                 # reason so a worker can note the failure honestly.
                 entry["download_error"] = str(e)[:200]
-                entry["download_attempts"] = 3
+                entry["download_attempts"] = 2  # plan length after B7
                 entry["download_failed_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         else:
             entry["download_error"] = "no url in attachment"
@@ -275,16 +308,46 @@ async def run_session(session_id: str, last_seq: int | None) -> tuple[str, int |
     Resume (op 6) is tried first when a previous session_id exists; if
     the server rejects it (op 9 / invalid session) the caller clears
     session_id and the next attempt does a fresh Identify (op 2).
+
+    B1: health is rewritten on every heartbeat and every dispatch
+    (throttled to 10s), with last_seq and last_dispatch_at, so a
+    wedged gateway no longer looks "ready" forever.
+    B3: events flow through a single asyncio.Queue, so inbox order
+    matches arrival order instead of thread scheduling.
+    B4: connect and Hello have 15s timeouts, and a watchdog breaks
+    the session if no frame arrives for ~2x the heartbeat interval.
+    B5: a failed heartbeat logs, sets hb_failed, and the read loop
+    breaks so the session resumes instead of waiting to time out.
     """
     token = get_access_token()
     url = get_gateway_url()
     heartbeat_interval = 30.0
+    hb_failed = asyncio.Event()
+    health: dict = {"bot": "", "session_id": session_id, "last_seq": last_seq,
+                    "last_dispatch_at": None}
+    last_health_write = 0.0
+
+    def touch_health(force: bool = False) -> None:
+        nonlocal last_health_write
+        if not health["bot"]:
+            return
+        now = time.monotonic()
+        if not force and now - last_health_write < 10:
+            return
+        last_health_write = now
+        write_health({"state": "ready", "bot": health["bot"],
+                      "session_id": health["session_id"],
+                      "last_seq": health["last_seq"],
+                      "last_dispatch_at": health["last_dispatch_at"]})
 
     proxy = os.environ.get("https_proxy") or os.environ.get("HTTPS_PROXY") or None
-    async with websockets.connect(url, max_size=8 * 1024 * 1024, proxy=proxy) as ws:
-        hello = json.loads(await ws.recv())
+    # B4: open_timeout so a handshake that never completes cannot hang.
+    async with websockets.connect(url, max_size=8 * 1024 * 1024, proxy=proxy,
+                                  open_timeout=15) as ws:
+        hello = json.loads(await asyncio.wait_for(ws.recv(), timeout=15))
         if hello.get("op") == 10:
             heartbeat_interval = float((hello.get("d") or {}).get("heartbeat_interval", 30000)) / 1000.0
+        watchdog = max(heartbeat_interval * 2, 30.0)
 
         if session_id:
             await ws.send(json.dumps({
@@ -307,28 +370,59 @@ async def run_session(session_id: str, last_seq: int | None) -> tuple[str, int |
                 await asyncio.sleep(max(heartbeat_interval - 2, 5))
                 try:
                     await ws.send(json.dumps({"op": 1, "d": last_seq}))
-                except Exception:
+                except Exception as e:  # noqa: BLE001 - B5: log, signal, stop
+                    log(f"heartbeat failed: {type(e).__name__}: {str(e)[:200]}")
+                    hb_failed.set()
                     return
+                touch_health()
+
+        async def consume(queue: asyncio.Queue) -> None:
+            while True:
+                t, d = await queue.get()
+                try:
+                    await asyncio.to_thread(handle_event, t, d)
+                    health["last_dispatch_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                    touch_health()
+                except Exception as e:  # noqa: BLE001 - one bad event must not kill the queue
+                    log(f"dispatch failed: {type(e).__name__}: {str(e)[:200]}")
+                finally:
+                    queue.task_done()
 
         hb = asyncio.create_task(heartbeat())
+        queue: asyncio.Queue = asyncio.Queue()
+        consumer = asyncio.create_task(consume(queue))
         try:
-            async for raw in ws:
+            while True:
+                if hb_failed.is_set() or hb.done():
+                    log("heartbeat task ended, reconnecting")
+                    break
+                try:
+                    raw = await asyncio.wait_for(ws.recv(), timeout=watchdog)
+                except asyncio.TimeoutError:
+                    log(f"watchdog: no frame for {watchdog:.0f}s, reconnecting")
+                    break
+                except websockets.exceptions.ConnectionClosed:
+                    log("websocket closed by server")
+                    break
                 payload = json.loads(raw)
                 op = payload.get("op")
                 if payload.get("s") is not None:
                     last_seq = payload["s"]
+                    health["last_seq"] = last_seq
                 if op == 0:
                     t = payload.get("t", "")
                     d = payload.get("d") or {}
                     if t == "READY":
                         session_id = d.get("session_id", "")
                         bot = (d.get("user") or {}).get("username", "")
+                        health["bot"] = bot
+                        health["session_id"] = session_id
                         log(f"READY bot={bot} session={session_id[:8]}...")
-                        write_health({"state": "ready", "bot": bot, "session_id": session_id})
+                        touch_health(force=True)
                     elif t in WATCHED_EVENTS:
-                        # Offload: attachment downloads can take seconds and
+                        # Queue: attachment downloads can take seconds and
                         # must not stall heartbeats / the WS read loop.
-                        await asyncio.to_thread(handle_event, t, d)
+                        queue.put_nowait((t, d))
                     elif t == "RESUMED":
                         log("RESUMED")
                 elif op == 7:  # reconnect requested
@@ -340,6 +434,7 @@ async def run_session(session_id: str, last_seq: int | None) -> tuple[str, int |
                     break
         finally:
             hb.cancel()
+            consumer.cancel()
     return session_id, last_seq
 
 
@@ -355,9 +450,19 @@ async def main() -> None:
     session_id = ""
     last_seq: int | None = None
     while True:
+        # B2: a clean return (op 7 / op 9 / server close) also backs
+        # off. Previously it reset the backoff and looped immediately,
+        # so a server that kept closing the session caused a reconnect
+        # storm with a token fetch on every loop.
+        session_start = time.monotonic()
         try:
             session_id, last_seq = await run_session(session_id, last_seq)
-            backoff = 2.0
+            uptime = time.monotonic() - session_start
+            if uptime < 60:
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, 60.0)
+            else:
+                backoff = 2.0
         except Exception as e:  # noqa: BLE001 - daemon must survive
             log(f"gateway error: {type(e).__name__}: {str(e)[:300]}")
             write_health({"state": "error", "error": str(e)[:300]})

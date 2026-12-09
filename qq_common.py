@@ -14,11 +14,13 @@ Changes in this patch (see PATCH_NOTES.md):
 """
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import time
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from pathlib import Path
 
 TOKEN_URL = "https://bots.qq.com/app/getAppAccessToken"
@@ -119,13 +121,52 @@ def api_base() -> str:
     return _env("QQ_API_BASE", DEFAULT_API_BASE).rstrip("/")
 
 
+_SESSION = None
+
+
+def _get_session():
+    # B6: one shared requests.Session instead of a fresh TCP/TLS
+    # connection per call. Use requests: urllib can fail with 407
+    # behind an authenticated egress proxy; requests handles proxy
+    # auth correctly.
+    global _SESSION
+    if _SESSION is None:
+        import requests
+
+        _SESSION = requests.Session()
+    return _SESSION
+
+
 def _http_json(method: str, url: str, body: dict | None = None, headers: dict | None = None, timeout: float = 20.0) -> dict:
-    # Use requests: urllib can fail with 407 behind an authenticated
-    # egress proxy; requests handles proxy auth correctly.
+    # B6: retry 429/5xx up to 3 times with exponential backoff,
+    # respecting Retry-After (capped at 10s). A single transient
+    # failure used to lose the reply outright.
     import requests
 
     hdrs = {"Content-Type": "application/json", **(headers or {})}
-    resp = requests.request(method, url, json=body, headers=hdrs, timeout=timeout)
+    last_exc: Exception | None = None
+    resp = None
+    for attempt in range(3):
+        try:
+            resp = _get_session().request(method, url, json=body, headers=hdrs, timeout=timeout)
+        except requests.RequestException as e:
+            last_exc = e
+            if attempt < 2:
+                time.sleep(0.5 * (2 ** attempt))
+                continue
+            raise
+        if resp.status_code in (429,) or resp.status_code >= 500:
+            if attempt < 2:
+                wait = 0.5 * (2 ** attempt)
+                try:
+                    wait = min(10.0, float(resp.headers.get("Retry-After", wait)))
+                except Exception:
+                    pass
+                time.sleep(wait)
+                continue
+        break
+    if resp is None:
+        raise RuntimeError(f"http request failed: {last_exc}")
     raw = resp.text or ""
     try:
         data = json.loads(raw) if raw.strip() else {}
@@ -143,44 +184,76 @@ def _load_token_cache() -> dict:
         return {}
 
 
-def _save_token_cache(token: str, expires_at: float) -> None:
+def _write_secure(path: Path, text: str) -> None:
+    """Write a file atomically with mode 600 from the start (C1).
+
+    The temp file is created with 0o600 before the replace, so the
+    secret is never world-readable in a window between replace and
+    chmod, and a kill mid-write cannot leave a 0644 file behind.
+    """
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = TOKEN_CACHE_PATH.with_suffix(".tmp")
-    tmp.write_text(json.dumps({"access_token": token, "expires_at": expires_at}), encoding="utf-8")
-    tmp.replace(TOKEN_CACHE_PATH)
+    tmp = path.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
-        os.chmod(TOKEN_CACHE_PATH, 0o600)
-    except Exception:
-        pass
+        os.write(fd, text.encode("utf-8"))
+    finally:
+        os.close(fd)
+    tmp.replace(path)
+
+
+def _save_token_cache(token: str, expires_at: float, app_id_value: str = "") -> None:
+    # C3: record which AppID produced this token, so a re-bind to a
+    # different bot does not keep using the old bot's token.
+    _write_secure(TOKEN_CACHE_PATH, json.dumps(
+        {"access_token": token, "expires_at": expires_at, "app_id": app_id_value}))
+
+
+@contextmanager
+def _token_lock():
+    """Exclusive lock on the token-cache file (B6).
+
+    Concurrent gateway + reply + worker processes expiring the token
+    at the same moment used to all fetch a new one (last writer wins).
+    """
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    with open(TOKEN_CACHE_PATH, "a+", encoding="utf-8") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
 
 
 def get_access_token(force_refresh: bool = False) -> str:
     """Return a valid access_token, refreshing 60s before expiry. One retry on timeout."""
     now = time.time()
-    if not force_refresh:
-        cache = _load_token_cache()
-        tok = cache.get("access_token", "")
-        exp = float(cache.get("expires_at", 0) or 0)
-        if tok and exp - now > 60:
-            return tok
-    payload = {"appId": app_id(), "clientSecret": app_secret()}
-    last_err: Exception | None = None
-    for _ in range(2):
-        try:
-            data = _http_json("POST", TOKEN_URL, payload, timeout=20.0)
-            break
-        except Exception as e:  # noqa: BLE001 - retry once per spec
-            last_err = e
-            data = {}
-    else:
-        raise RuntimeError(f"token request failed: {last_err}")
-    tok = data.get("access_token", "")
-    if not tok:
-        # Do not log secret; surface platform code/message only.
-        raise RuntimeError(f"token response missing access_token: code={data.get('code')} message={data.get('message')}")
-    expires_in = int(data.get("expires_in", 7200) or 7200)
-    _save_token_cache(tok, now + expires_in)
-    return tok
+    with _token_lock():
+        if not force_refresh:
+            cache = _load_token_cache()
+            tok = cache.get("access_token", "")
+            exp = float(cache.get("expires_at", 0) or 0)
+            # C3: a cache entry from a different AppID is a miss.
+            cached_app = cache.get("app_id", "")
+            if tok and exp - now > 60 and (not cached_app or cached_app == app_id()):
+                return tok
+        payload = {"appId": app_id(), "clientSecret": app_secret()}
+        last_err: Exception | None = None
+        for _ in range(2):
+            try:
+                data = _http_json("POST", TOKEN_URL, payload, timeout=20.0)
+                break
+            except Exception as e:  # noqa: BLE001 - retry once per spec
+                last_err = e
+                data = {}
+        else:
+            raise RuntimeError(f"token request failed: {last_err}")
+        tok = data.get("access_token", "")
+        if not tok:
+            # Do not log secret; surface platform code/message only.
+            raise RuntimeError(f"token response missing access_token: code={data.get('code')} message={data.get('message')}")
+        expires_in = int(data.get("expires_in", 7200) or 7200)
+        _save_token_cache(tok, now + expires_in, app_id())
+        return tok
 
 
 def auth_headers(token: str | None = None) -> dict:
@@ -198,15 +271,18 @@ def api_post(path: str, body: dict) -> dict:
 
 def get_gateway_url() -> str:
     # Prefer /gateway/bot (new), fall back to /gateway (legacy docs).
+    # B6: keep the original error instead of a generic message.
+    last_err: Exception | None = None
     for path in ("/gateway/bot", "/gateway"):
         try:
             data = api_get(path)
             url = data.get("url", "")
             if url:
                 return url
-        except Exception:
+        except Exception as e:
+            last_err = e
             continue
-    raise RuntimeError("could not obtain gateway url")
+    raise RuntimeError(f"could not obtain gateway url: {last_err}")
 
 
 def load_owner() -> dict:
@@ -217,14 +293,7 @@ def load_owner() -> dict:
 
 
 def save_owner(owner: dict) -> None:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = OWNER_PATH.with_suffix(".tmp")
-    tmp.write_text(json.dumps(owner, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(OWNER_PATH)
-    try:
-        os.chmod(OWNER_PATH, 0o600)
-    except Exception:
-        pass
+    _write_secure(OWNER_PATH, json.dumps(owner, ensure_ascii=False, indent=2))
 
 
 def send_text(kind: str, target: str, content: str, msg_id: str = "", msg_seq: int = 1,
@@ -255,13 +324,7 @@ def record_ack(msg_id: str, conv_key: str) -> None:
     # passive window: an older ack can never affect a seq decision.
     cutoff = time.time() - ACK_TTL_SECS
     state = {k: v for k, v in state.items() if float(v.get("at", 0)) > cutoff}
-    tmp = ACK_STATE_PATH.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state), encoding="utf-8")
-    tmp.replace(ACK_STATE_PATH)
-    try:
-        os.chmod(ACK_STATE_PATH, 0o600)
-    except Exception:
-        pass
+    _write_secure(ACK_STATE_PATH, json.dumps(state))
 
 
 def next_seq_for(msg_id: str) -> int:

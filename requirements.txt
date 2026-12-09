@@ -1,3 +1,6 @@
-websockets>=12
-requests>=2.31
-qrcode[pil]>=7.4
+# Pinned with upper bounds (C6): a fresh install must not silently pull a
+# breaking major release. Installed versions verified 2026-12-09:
+# websockets 17.4, requests 2.34.2.
+websockets>=12,<18
+requests>=2.31,<3
+qrcode[pil]>=7.4,<8

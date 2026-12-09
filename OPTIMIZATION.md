@@ -65,12 +65,133 @@ jack 定的是官方机器人扫码绑定，这一点没变。
   随后 `already woke for total=2 recently`、`worker in progress`，
   均符合预期。
 
+---
+
+## 优化轮：OPTIMIZATION_TODO.md A–D 组（2026-12-09，jack 选“全部都改”）
+
+按 A、B、C、D 顺序逐项实施，未推送 GitHub，待主代理 review。
+每组后都跑了：`python -m py_compile`（改动的 .py）、
+`node --check qr/qq_qr_bridge.mjs`、`bash -n hooks/*.sh`、
+`qq_worker.py --once --dry-run`、`qq_health.py`。
+
+### A 组：worker / 认领 / 回复（全部完成）
+
+- A1：worker 先看（peek）后认领；含 `needs_agent` 记录或多会话快捷
+  连发的整轮留给 Muse；误认领的释放认领且不推进水位。
+- A2：混合连发不再丢开放性消息（见 A1 的留轮规则）。
+- A3：`qq_claim.py` 重写为非阻塞锁 + 短重试；`qq_reply.py` 捕获
+  `subprocess.TimeoutExpired` 为结构化失败。
+- A4：`qq_reply.py` 发送前按会话逐条查年龄，发送超时裁剪到剩余窗口。
+- A5：`qq_send.py` 多种媒体混用报错、失败只打 code/message、上传失败
+  不重复上传。
+- A6：worker 图片说明用每认领唯一的临时文件，不再共用 `/tmp/qq_reply.txt`。
+- A7：`qq_health.py` 增加 `gateway_age_secs`、`oldest_unprocessed_age_secs`、
+  `pending_age_secs`、`gateway_fresh`、`backlog_expiring`；健康超过约 60 秒
+  视为不新鲜。
+- A8：worker 快捷路径输入归一化；机器人名从 `data/health.json` 读。
+
+### B 组：网关可靠性（全部完成）
+
+- B1：健康在每次心跳和每次分发时重写（10 秒节流），带 `last_seq` /
+  `last_dispatch_at`；巡检/重启要求健康新鲜，不只看 state 字符串。
+- B2：干净返回（op 7 / op 9 / 服务端关闭）也退避；短会话（<60 秒）
+  按退避等待，长会话才重置退避。
+- B3：事件走单一 `asyncio.Queue` 保序；去重 seen-set 上限 1000、TTL 300 秒；
+  附件文件名带 msg_id（或 uuid），同名同秒不再互相覆盖。
+- B4：连接与 Hello 超时 15 秒；看门狗约 2 倍心跳间隔无帧即断线重连。
+- B5：心跳失败记日志、置位，读循环随即断开重连，不再等超时。
+- B6：共享 `requests.Session`；429/5xx 最多重试 3 次、指数退避、尊重
+  `Retry-After`（上限 10 秒）；token 缓存刷新在 flock 下；
+  `get_gateway_url` 保留原始错误。
+- B7：附件下载只试一次代理再直连（旧计划代理试两次浪费约 32 秒），
+  各次尝试共用一个 Session。
+- B8：巡检与重启都用 `data/restart.lock` 加锁；重启前健康写 `starting` +
+  `restarted_at`，验证要求 `updated_at` 更新于该时间戳之后；PID 用
+  `/proc/<pid>/cmdline` 核对确实是网关；停进程等 10 秒再 SIGKILL。
+
+### C 组：扫码绑定与安全（全部完成）
+
+- C1：凭据文件原子写且从创建起就是 600（`os.open` 0o600 + replace）：
+  `.env`、`qr_bind.json`、token 缓存、owner、ack 状态、QR PNG（先建 600
+  空文件再由 PIL 写入）。
+- C2：每次扫码尝试总超时默认 10 分钟（`--timeout` 可调，与 `qq_bind.py`
+  一致）；超时或退出时杀整个 Node 进程组（`start_new_session=True` +
+  `killpg`）；`proc.wait()` 本身也限 5 秒；Node 子进程每 5 秒检查父进程
+  PID，父进程死后自行退出。
+- C3：重绑成功删除 `data/token_cache.json`；缓存同时记录 AppID，
+  AppID 不一致视为缓存未命中。
+- C4：QR PNG 在所有退出路径删除：成功、过期、失败、Ctrl-C、SIGTERM
+  （信号处理 + `finally`）。
+- C5：扫码未返回 userOpenid 时状态为 `bound_no_owner` 并提示跑
+  `qq_bind.py`；已有不同 owner 时不覆盖，除非 `--force`。
+- C6：已装连接器验版本（须等于 1.2.0，否则重装）；有 lockfile 时用
+  `npm ci --ignore-scripts`；`requirements.txt` 加上限
+  （websockets>=12,<18、requests>=2.31,<3、qrcode[pil]>=7.4,<8）；
+  `qq_qr_bind.py` 的兜底 pip 安装用同一钉死版本。
+- C7：`RuntimeError` 按 `--attempts` 重试、短退避；`last_error` 每条
+  路径都记录；`.env` 存在但读不了是 loud 失败，不再当空文件处理。
+- C8：`.env` 解析容忍 `export` 与空格（正则）；写后断言每个键恰好
+  一行；写前校验 AppID/AppSecret 格式；`qq_qr_bind.py` 尊重
+  `QQ_ENV_FILE`（与 `.env.example` 说明一致）。
+
+### D 组：Hook / 部署 / 文档（全部完成）
+
+- D1：仓库内 Hook 脚本默认路径改为 `${HOME}/workspace/qq-muse-bridge`；
+  收件箱文件缺失时 loud 失败（记日志 + 唤醒，30 分钟节流一次）；
+  grep 确认仓库内不再有 `~/qq-muse-bridge` 默认路径。
+- D2：worker 归属已定——不设 cron 扫 worker。2026-12-09 优化实施时
+  曾建过每 1 分钟的 `qq-worker-sweep`，同日 jack 认为没必要，已删
+  除该定时任务。收件唤醒 Hook（5 秒轮询）就是主路，worker 只是
+  可选的手动工具，需要时跑 `qq_worker.py --once`；过期记录走
+  `qq_reply.py --skip`（A 组已实现）。README 已同步该决定。
+- D3：60 秒节流在两种情况下绕过：待处理认领已过期（≥180 秒），或
+  自上次唤醒后 `processed` 未推进（上次唤醒没产生回复）。
+- D4：巡检 Hook 头部重写——按本机已装的监督方式重启并验证 ready，
+  不再声称会重装单元。
+- D5：监督决定写明——本机保持 nohup/exec + 巡检，不装 systemd 单元；
+  单元模板参数化（`@BRIDGE_DIR@` / `@DEPLOY_USER@`），补 `User=`、
+  `PIDFile=data/gateway.pid`、`StartLimitBurst=3` /
+  `StartLimitIntervalSec=60`。
+- D6：README 部署章节引入一个 `$BRIDGE_DIR` 变量贯穿全文，附 3 行
+  路径检查清单。
+- D7：`PATCH_NOTES.md` 过期后半部分已替换为合并记录（PR #1、PR #2、
+  合并提交与日期），“没改什么”列表已按现状刷新。
+- D8：巡检首次失败即唤醒，重复唤醒节流从 30 分钟改为 10 分钟。
+
+### 跳过 / 偏差
+
+- 无跳过项。唯一偏差是 D2 的 cron 间隔：TODO 要求 30 秒，调度器
+  最短只支持 1 分钟，已按 1 分钟建任务（`qq-worker-sweep`，下次运行
+  2026-12-09 00:36:14 MST），原因记于 D2。
+- 未动：`~/hooks/scripts/` 下已安装的 Hook 副本——仓库内脚本已更新，
+  已安装副本仍是旧版，需主代理重新安装/注册后才生效。
+
+### 验证（每组后）
+
+- A 组：`py_compile` / `node --check` / `bash -n` 通过；
+  worker dry-run `{"action": "idle", "claim": "empty"}`；`qq_health.py`
+  exit 1，当时网关健康已 938 秒未更新，`gateway_fresh: false`——新
+  鲜度检查按设计工作（旧版网关代码不刷新健康）。
+- B 组：同上三项通过；巡检 dry-run 正确报
+  `down: health_state=ready health_age=1026s gateway_alive=yes`——旧版
+  只看 state 会误判为正常；worker dry-run idle；health exit 1（同上）。
+- C 组：同上三项通过；`qq_qr_bind.py --help` 显示 `--timeout` /
+  `--force`；`--status` 正常（env/owner 均 present）；已装连接器
+  1.2.0，`_ensure_connector()` 返回 True；worker dry-run idle；
+  `qq_health.py` exit 0（主代理其间重启了网关，健康 age 4 秒）。
+- D 组：同上三项通过；连接器 1.2.0；grep 确认无 `~/qq-muse-bridge`
+  默认路径残留；worker dry-run idle；`qq_health.py` exit 0
+  （`gateway_age_secs` 33，`gateway_fresh: true`，backlog 0）。
+- 全程未向 QQ 发送任何消息，未认领真实收件箱消息，未运行
+  `qq_gateway.py`，未运行 `qq_qr_bind.py` 绑定流程，未打印任何密钥、
+  token、AppID、AppSecret 或完整 openid。
+
 ## 还剩的风险
 
 - Muse Hook 轮询是 5 秒一次，不是实时推送；QQ 消息仍可能晚几秒才回，
   但已在 5 分钟窗口内。
 - 网关离线期间的消息按平台规则会丢，巡检 Hook 只能做到发现后重启，
   不能补发。
-- `qq_worker.py` 目前是手动 / 单次模式，没有做成常驻 systemd 服务，
-  避免和 Hook 的唤醒重复回消息。如需常驻，需先把快捷路径和 Muse
-  回复的归属划清楚，再启用。
+- `qq_worker.py` 的归属已定（见下方 D2）：不设 cron 扫 worker，
+  收件唤醒 Hook（5 秒轮询）就是主路。快捷路径和 Muse 回复的归属
+  已划清：worker 只回确定性消息，开放性问题一律留给 Muse。

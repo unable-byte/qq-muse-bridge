@@ -32,6 +32,24 @@ function emit(obj) {
 
 const controller = new AbortController();
 
+// C2: if the Python parent dies, terminate instead of polling the
+// bind task forever as an orphan. The parent passes its PID via
+// QQ_QR_PARENT_PID (qq_qr_bind.py also kills the whole process group
+// on timeout; this is the belt-and-braces path for a parent that is
+// killed outright, e.g. SIGKILL).
+const parentPid = Number(process.env.QQ_QR_PARENT_PID || 0);
+if (parentPid > 0) {
+  setInterval(() => {
+    try {
+      // Signal 0: throws ESRCH when the PID no longer exists.
+      process.kill(parentPid, 0);
+    } catch {
+      try { controller.abort(); } catch {}
+      process.exit(143);
+    }
+  }, 5000).unref();
+}
+
 let done = false;
 function finish(code) {
   if (done) return;

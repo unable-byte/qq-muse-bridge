@@ -1,23 +1,37 @@
 # QQ gateway systemd unit (template).
-# IMPORTANT: replace every /opt/qq-muse-bridge below with your actual
-# deployment path before installing. Install to
-# /etc/systemd/system/qq-gateway.service, then:
+# IMPORTANT: replace every @BRIDGE_DIR@ below with your actual
+# deployment path and @DEPLOY_USER@ with the user that owns the
+# deployment before installing, e.g.:
+#   sed -i 's|@BRIDGE_DIR@|/opt/qq-muse-bridge|g; s|@DEPLOY_USER@|qqbridge|g' \
+#     systemd/qq-gateway.service
+# Then install to /etc/systemd/system/qq-gateway.service and run:
 #   systemctl daemon-reload && systemctl enable --now qq-gateway.service
+#
+# SUPERVISION DECISION (D5): this host (the reference deployment)
+# stays on nohup/exec + qq_patrol.sh — the unit must NOT be installed
+# here. Installing it alongside the nohup gateway would start a
+# second gateway: duplicated inbox lines and duplicated replies.
+# Use this unit only on a host that has no nohup gateway running,
+# and never run both supervision methods at the same time.
 [Unit]
 Description=QQ official bot gateway for Muse
 After=network-online.target
 Wants=network-online.target
+StartLimitBurst=3
+StartLimitIntervalSec=60
 
 [Service]
 Type=simple
-WorkingDirectory=/opt/qq-muse-bridge
+User=@DEPLOY_USER@
+WorkingDirectory=@BRIDGE_DIR@
+PIDFile=@BRIDGE_DIR@/data/gateway.pid
 # QQ credentials only (chmod 600, outside git). Do NOT put AppSecret
 # directly in this unit file.
-EnvironmentFile=/opt/qq-muse-bridge/.env
+EnvironmentFile=@BRIDGE_DIR@/.env
 # Proxy (optional): if your host must egress via a proxy, put the proxy
 # variables in data/proxy.env (see README); the daemon loads that file
 # itself. Never persist rotating proxy passwords in this unit file.
-ExecStart=/opt/qq-muse-bridge/.venv/bin/python /opt/qq-muse-bridge/qq_gateway.py
+ExecStart=@BRIDGE_DIR@/.venv/bin/python @BRIDGE_DIR@/qq_gateway.py
 Restart=always
 RestartSec=5
 TimeoutStopSec=15

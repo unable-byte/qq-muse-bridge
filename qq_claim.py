@@ -35,53 +35,74 @@ def _read_processed() -> int:
         return 0
 
 
+def _do_claim() -> int:
+    # Claim body; the claim lock is held by the caller (main()).
+    if PENDING_PATH.exists():
+        try:
+            pending = json.loads(PENDING_PATH.read_text(encoding="utf-8"))
+            age = time.time() - float(pending.get("claimed_at", 0))
+        except Exception:
+            age = STALE_SECS + 1
+        if age < STALE_SECS:
+            print(json.dumps({"status": "already_claimed", "age_secs": round(age)}))
+            return 2
+    lines = []
+    if INBOX_PATH.exists():
+        lines = INBOX_PATH.read_text(encoding="utf-8").splitlines()
+    processed = _read_processed()
+    if len(lines) <= processed:
+        print(json.dumps({"status": "empty", "total": len(lines), "processed": processed}))
+        return 0
+    records = []
+    for line in lines[processed:]:
+        try:
+            rec = json.loads(line)
+        except Exception:
+            continue
+        if rec.get("wake"):
+            records.append(rec)
+    if not records:
+        # Only non-wake lines: advance watermark, nothing to answer.
+        PROCESSED_PATH.write_text(str(len(lines)), encoding="utf-8")
+        print(json.dumps({"status": "no_wake", "total": len(lines)}))
+        return 0
+    pending = {
+        "claimed_at": time.time(),
+        "through_line": len(lines),
+        "records": records,
+    }
+    tmp = PENDING_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(pending, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(PENDING_PATH)
+    try:
+        os.chmod(PENDING_PATH, 0o600)
+    except Exception:
+        pass
+    print(json.dumps({"status": "claimed", "count": len(records), "records": records}, ensure_ascii=False))
+    return 0
+
+
 def main() -> int:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    with open(LOCK_PATH, "w", encoding="utf-8") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        if PENDING_PATH.exists():
+    # A3: non-blocking lock with a short retry loop instead of blocking
+    # forever. qq_reply.py holds this same lock for the whole send, so
+    # a long send used to wedge every claim call behind it.
+    lock = open(LOCK_PATH, "w", encoding="utf-8")
+    try:
+        acquired = False
+        for _ in range(20):
             try:
-                pending = json.loads(PENDING_PATH.read_text(encoding="utf-8"))
-                age = time.time() - float(pending.get("claimed_at", 0))
-            except Exception:
-                age = STALE_SECS + 1
-            if age < STALE_SECS:
-                print(json.dumps({"status": "already_claimed", "age_secs": round(age)}))
-                return 2
-        lines = []
-        if INBOX_PATH.exists():
-            lines = INBOX_PATH.read_text(encoding="utf-8").splitlines()
-        processed = _read_processed()
-        if len(lines) <= processed:
-            print(json.dumps({"status": "empty", "total": len(lines), "processed": processed}))
-            return 0
-        records = []
-        for line in lines[processed:]:
-            try:
-                rec = json.loads(line)
-            except Exception:
-                continue
-            if rec.get("wake"):
-                records.append(rec)
-        if not records:
-            # Only non-wake lines: advance watermark, nothing to answer.
-            PROCESSED_PATH.write_text(str(len(lines)), encoding="utf-8")
-            print(json.dumps({"status": "no_wake", "total": len(lines)}))
-            return 0
-        pending = {
-            "claimed_at": time.time(),
-            "through_line": len(lines),
-            "records": records,
-        }
-        tmp = PENDING_PATH.with_suffix(".tmp")
-        tmp.write_text(json.dumps(pending, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(PENDING_PATH)
-        try:
-            os.chmod(PENDING_PATH, 0o600)
-        except Exception:
-            pass
-        print(json.dumps({"status": "claimed", "count": len(records), "records": records}, ensure_ascii=False))
-        return 0
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except OSError:
+                time.sleep(0.1)
+        if not acquired:
+            print(json.dumps({"status": "lock_busy", "error": "claim lock held by another worker"}))
+            return 2
+        return _do_claim()
+    finally:
+        lock.close()
 
 
 if __name__ == "__main__":

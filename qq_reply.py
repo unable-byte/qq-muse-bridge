@@ -72,11 +72,34 @@ def _send_error_code(output: str) -> str:
     return ""
 
 
-def _send_once(conv: dict, args) -> tuple[str, str]:
+def _run_send(cmd: list[str], timeout: float) -> tuple[int, str] | None:
+    """Run qq_send.py once. Returns (returncode, output), or None on
+    timeout (A3: a timeout is a structured failure, never a traceback)."""
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return result.returncode, (result.stdout + result.stderr).strip()
+    except subprocess.TimeoutExpired:
+        return None
+
+
+def _classify_send(code: int, out: str) -> tuple[str, str]:
+    if code == 0:
+        return "sent", out
+    err = _send_error_code(out)
+    if err == "40054005":
+        return "already_sent", out
+    if err == "40034005":
+        return "expired", out
+    return "failed", out
+
+
+def _send_once(conv: dict, args, timeout: float = 60.0) -> tuple[str, str]:
     """One attempt to send to one conversation. Returns (outcome, output).
 
     outcome is "sent", "already_sent" (40054005), "expired" (40034005)
-    or "failed".
+    or "failed". A subprocess timeout returns "failed" with a short
+    note (A3). A media-upload failure is not retried: retrying would
+    re-upload the same file (A5).
     """
     seq = next_seq_for(conv["msg_id"])
     cmd = [sys.executable, str(SEND_PY), "--type", conv["type"],
@@ -88,28 +111,21 @@ def _send_once(conv: dict, args) -> tuple[str, str]:
                       ("--voice", args.voice), ("--file", args.file)):
         if val:
             cmd += [flag, val]
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-    out = (result.stdout + result.stderr).strip()
-    if result.returncode == 0:
-        return "sent", out
-    code = _send_error_code(out)
-    if code == "40054005":
-        return "already_sent", out
-    if code == "40034005":
-        return "expired", out
+    ran = _run_send(cmd, timeout)
+    if ran is None:
+        return "failed", f"send timed out after {timeout:.0f}s"
+    outcome, out = _classify_send(*ran)
+    if outcome != "failed":
+        return outcome, out
+    if "media upload failed" in out:
+        return "failed", out
     # One code-side retry for other errors only; the agent should not
     # spend a turn on this.
     time.sleep(2)
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-    out = (result.stdout + result.stderr).strip()
-    if result.returncode == 0:
-        return "sent", out
-    code = _send_error_code(out)
-    if code == "40054005":
-        return "already_sent", out
-    if code == "40034005":
-        return "expired", out
-    return "failed", out
+    ran = _run_send(cmd, timeout)
+    if ran is None:
+        return "failed", f"send timed out after {timeout:.0f}s (retry)"
+    return _classify_send(*ran)
 
 
 def _record_metric(records: list) -> None:
@@ -180,20 +196,41 @@ def main() -> int:
             return 0
 
         # One reply per conversation, passive to its latest message id.
+        # A4: check the passive window BEFORE sending. A conversation
+        # whose latest message is already past the 300s window is
+        # marked expired without spending two send attempts on it, and
+        # each send's timeout is capped at the remaining window.
         convs: dict[str, dict] = {}
         for rec in records:
             if str(rec.get("event", "")).startswith("GROUP"):
                 key = f"group:{rec.get('group_openid','')}"
-                convs[key] = {"type": "group", "target": rec.get("group_openid", ""), "msg_id": rec.get("id", "")}
+                convs[key] = {"type": "group", "target": rec.get("group_openid", ""), "msg_id": rec.get("id", ""),
+                              "received_epoch": float(rec.get("received_epoch") or 0)}
             else:
                 key = f"c2c:{rec.get('user_openid','')}"
-                convs[key] = {"type": "c2c", "target": rec.get("user_openid", ""), "msg_id": rec.get("id", "")}
+                convs[key] = {"type": "c2c", "target": rec.get("user_openid", ""), "msg_id": rec.get("id", ""),
+                              "received_epoch": float(rec.get("received_epoch") or 0)}
+
+        now = time.time()
+        fresh_convs = []
+        expired = False
+        for conv in convs.values():
+            age = now - conv["received_epoch"] if conv["received_epoch"] else 0
+            if conv["received_epoch"] and age > 300:
+                expired = True
+                continue
+            remaining = 300 - age if conv["received_epoch"] else 60
+            conv["timeout"] = max(5.0, min(60.0, remaining))
+            fresh_convs.append(conv)
+        if not fresh_convs:
+            _finish_locked(through_line)
+            print(json.dumps({"status": "expired", "replies": 0, "count": len(records)}))
+            return 0
 
         sent = 0
-        expired = False
         last_error = ""
-        for conv in convs.values():
-            outcome, out = _send_once(conv, args)
+        for conv in fresh_convs:
+            outcome, out = _send_once(conv, args, timeout=conv["timeout"])
             if outcome in ("sent", "already_sent"):
                 sent += 1
             elif outcome == "expired":

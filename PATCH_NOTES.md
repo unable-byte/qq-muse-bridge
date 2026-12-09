@@ -12,9 +12,9 @@
 - **新增 `qq_restart.sh`**：只按 `data/gateway.pid` 里的 PID 停网关，绝不用 `pkill -f`；支持 `--dry-run`，只看不改。
 - **说明 `README.md`**：新增“本次更新”和“实测状态”，写明重启要用 `./qq_restart.sh`、不能同时跑 systemd 和 nohup、主动消息月度额度未验证。
 
-## 没改什么
+## 没改什么（该补丁当时的范围；后续优化轮改动见下方合并记录）
 
-- `qq_claim.py`、`qq_bind.py`、`qq_health.py`、hooks、systemd、requirements、LICENSE 都没动。
+- 该补丁当时没动 `qq_claim.py`、`qq_bind.py`、`qq_health.py`、hooks、systemd、requirements、LICENSE（2026-12-09 优化轮后来改了其中大部分，见下方）。
 - 没带 Muse 专用的 `qq_notify.py`、`qq_respond.py`，也没带任何 `.env`、owner、token、AppID/AppSecret。
 - 没加“收到，正在回…”这种自动确认回复。
 
@@ -28,197 +28,27 @@
 6. 消息超过 5 分钟再回复，确认返回过期并推进水位，不再重试。
 
 ---
+# 合并记录（已合入 main）
 
-# Patch notes — direct push to main (staging, NOT pushed yet)
+以下内容替代原来过期的 staging 章节（曾写“NOT pushed yet”）。两次更新均已合入 main：
 
-Source: https://github.com/unable-byte/qq-muse-bridge
-Staging directory: `~/workspace/qq-muse-bridge-pr/`
-Prepared: 2026-12-05, from fixes proved live in a same-architecture
-deployment (`~/workspace/qq-bridge/`, bot jjmuse, 12 messages processed,
-image/file send and image receive verified — see README "实测状态").
+- **PR #1（2026-12-09 合并，`1e21b071a88617181fbf77879aad1aaae6440031`）**：官方机器人扫码绑定（`qq_qr_bind.py` + `qr/qq_qr_bridge.mjs`，`@tencent-connect/qqbot-connector@1.2.0`）、Hook 自动唤醒修复（`qq-inbox-watch.sh` 每 5 秒、`qq-gateway-patrol.sh` 每 60 秒，实际注册进 Muse）、快捷回复 `qq_worker.py` 与 `OPTIMIZATION.md`。分支 `feat/qr-bind-and-auto-wake`，提交 `fe48bb2533d10d59160e8bd7ccc4d868fe613283`，基于 main `90cc833`，10 个文件、+757 行。
+- **PR #2（2026-12-09 合并，`c9db2e9d72edb127487346ca6c32323d820b35a4`）**：README 更新——扫码绑定写成推荐方式，补了 `qq_worker.py` 和“Hook 必须实际注册”的提醒，补了 2026-12-09 实测状态。
+- **优化轮（2026-12-09，见 `OPTIMIZATION_TODO.md` / `OPTIMIZATION.md`）**：A 组（worker 先看后认领、混合连发不丢、认领锁重试、超时按窗口裁剪、发送失败分类、健康新鲜度）、B 组（每次心跳写健康、重连退避、有序队列与去重、看门狗、共享 HTTP 会话与重试、token 缓存加锁、巡检/重启新鲜度校验与重启锁）、C 组（凭据文件 600 原子写、扫码总超时与子进程清理、重绑失效 token 缓存、QR 图全路径删除、owner 冲突保护、依赖钉死上限）、D 组（Hook 默认路径改 `~/workspace/qq-muse-bridge`、worker 改 cron 每分钟扫一次、Hook 节流绕过、巡检首次失败即唤醒、systemd 单元模板参数化）。未推送，待主代理 review 后处理。
 
-**Nothing in this directory was pushed. No GitHub credentials were
-used, no login happened, and the original repo at
-`~/workspace/qq-muse-bridge/` was not edited in place.** The files
-here are improved versions to be copied over the repo files of the
-same name (plus the new `qq_restart.sh`), reviewed, then pushed by
-the repo owner.
+## 没改什么（截至本轮优化后）
 
-Suggested commit message for the direct push to main:
+- `qq_bind.py`、`LICENSE`、`.env.example` 没动（`.env.example` 里 `QQ_ENV_FILE` 的说明已与 `qq_qr_bind.py` 的实际行为一致）。
+- 没带任何 `.env`、owner、token、AppID/AppSecret 或 `data/` 运行时文件。
+- 没加“收到，正在回…”这种自动确认回复。
+- 网关仍只走官方路线：不冒充个人 QQ 号，不用 OneBot / NapCat / Lagrange。
 
-```
-Fix send race, Resume, patrol/restart, ack seq and attachment URL handling
+## 推送后还需要在真机上验证
 
-- Gateway: Resume (op 6) first on reconnect, fresh Identify fallback
-- Reply: hold the send lock for the whole send; 40054005 = already
-  sent, 40034005 = window expired (advance watermark, no retry loop)
-- Ack seq only valid within the 300s passive window
-- Patrol: check the live gateway process (PID/pgrep) before systemd;
-  never start a second gateway while a nohup one is alive
-- Add qq_restart.sh (PID-file only, never pkill -f); gateway writes
-  data/gateway.pid on startup
-- Attachments: never store the QQ CDN URL in inbox.jsonl; mime
-  falls back to filename; media uploads validated (<=50 MB)
-- README: verified test status, restart/patrol guidance
-```
-
-## Files in this staging directory
-
-Only files that changed are included. Unchanged files
-(`qq_claim.py`, `qq_bind.py`, `qq_health.py`, `hooks/`, `systemd/`,
-`requirements.txt`, `LICENSE`, `.env.example`, `.gitignore`) are
-NOT in staging and must NOT be overwritten.
-
-### qq_common.py — changed
-- `ACK_TTL_SECS = 300` (was an implicit 24h prune in `record_ack`).
-- `record_ack()` now prunes ack entries older than 300s.
-- `next_seq_for()` now returns 2 only if the ack entry is <300s old;
-  older entries return 1.
-- Why: passive replies only live ~5 minutes. A stale ack entry used
-  to force seq 2 on a later, unrelated retry, which the platform
-  rejects. Verified in our deployment: 4 old ack records that used
-  to parse as seq 2 now parse as seq 1.
-
-### qq_gateway.py — changed
-- `run_session()` now takes `(session_id, last_seq)` and returns them.
-  On reconnect it sends Resume (op 6, token + session_id + seq)
-  first when a session_id exists; on op 9 (invalid session) it
-  clears `session_id` so the next attempt does a fresh Identify
-  (op 2). `main()` keeps session_id/last_seq across reconnects.
-  The original code always did a fresh Identify and noted Resume
-  "can be added once live-tested".
-- `main()` writes `data/gateway.pid` (own PID) on startup, so
-  `qq_restart.sh` / `qq_patrol.sh` can find it safely.
-- `handle_event()` attachment handling: the download URL is popped
-  from the record and never stored — only `url_present`,
-  `filename`, `mime`, `size`, `local_path`, `download_route`,
-  `download_attempts` (and `download_error` on failure) are kept.
-  The original kept the full URL in the inbox record; QQ CDN URLs
-  carry temporary credentials (fileid/rkey/token/sign).
-- Mime fallback: when `content_type` is generic (`""`, `"file"`,
-  `"application/octet-stream"`), fall back to
-  `mimetypes.guess_type(filename)`, so a `.png` is recorded as
-  `image/png` instead of `"file"`.
-- `download_attachment()` now returns `(local_path, route, attempts,
-  size)` (was 3 values, no size) and aborts above
-  `MAX_DOWNLOAD_BYTES = 50 MB`, cleaning up the partial file.
-- Ping fast path unchanged. No auto-ack was added (deliberately:
-  the owner found a generic "收到，正在回…" reply stiff/robotic).
-
-### qq_reply.py — changed
-- The send lock (`claim.lock`) is now held for the WHOLE send
-  (non-blocking `LOCK_EX | LOCK_NB`), not only for advancing the
-  watermark. If the lock is already held, it prints
-  `{"status": "already_sending"}` and exits 2 without sending.
-  The pending claim is re-read after acquiring the lock; if it is
-  already gone / already processed, it prints `already_sent` and
-  exits 0. This fixes the race that once produced 40054005 when
-  two workers (e.g. a hook worker and a cron worker) sent the
-  same reply at once — observed live in our deployment.
-- Send outcomes are classified: `40054005` (msg_seq already used)
-  = already sent, count it and continue; `40034005` (5-minute
-  window expired) = expired, do not retry, and if nothing was
-  sent, advance the watermark as expired and report
-  `{"status": "expired"}`. Other failures keep the pending claim
-  for retry (one code-side retry, as before) and exit 1.
-- Group replies now cover every `GROUP_*` event
-  (`startswith("GROUP")`), not only `GROUP_AT_MESSAGE_CREATE`.
-- `--skip` still advances the watermark, now under the same lock.
-
-### qq_send.py — changed
-- `upload_media()` now validates first: file must exist, be
-  non-empty, and be <= `MAX_UPLOAD_BYTES = 50 MB`; otherwise it
-  refuses with a plain message instead of reading a huge file
-  into memory or failing mid-upload.
-- On upload failure it reports only `code=… message=…`, never the
-  raw response body.
-- Send logic, msg_type values, file_type mapping and CLI unchanged.
-
-### qq_patrol.sh — changed
-- Health check now starts with the live process: PID file
-  (`data/gateway.pid`) first, then `pgrep -f "[q]q_gateway.py"`
-  (bracket pattern cannot match this script's own command line).
-  `ready + process alive` = ok, regardless of systemd status.
-  The original only checked `systemctl is-active`, so a healthy
-  nohup gateway was reported "down".
-- Recovery no longer installs a systemd unit while a gateway is
-  alive. If a systemd unit is already installed in /etc, it
-  restarts that service; otherwise it restarts with the same
-  nohup method (`setsid … -u qq_gateway.py`), which writes a new
-  PID file. If a process is alive but unhealthy and there is no
-  PID file, it refuses to guess and exits 1.
-- `--dry-run` still reports only and changes nothing.
-
-### qq_restart.sh — NEW
-- Safe restart: kill only the PID in `data/gateway.pid`, wait up
-  to 10s (then SIGKILL if still alive), start a new gateway with
-  `setsid … -u qq_gateway.py`, verify `health.json` becomes
-  `ready` within ~30s. `--dry-run` reports what it would stop.
-- Never uses `pkill -f qq_gateway.py`: that pattern matches the
-  shell running the command and kills the caller too — this
-  happened once during our live work. If there is a live gateway
-  but no PID file (gateway predates the PID-file change), it
-  refuses and tells the operator to stop it by PID.
-- Uses `.venv/bin/python` when present, otherwise `python3`.
-
-### README.md — changed
-- File table: added `qq_restart.sh`, updated `qq_gateway.py` /
-  `qq_reply.py` / `qq_send.py` / `qq_patrol.sh` descriptions.
-- New "本次更新" section summarising this patch.
-- Deployment step 5: warn against running systemd + nohup at the
-  same time (two gateways = duplicated inbox lines/replies).
-- Step 7: restart via `./qq_restart.sh`, never `pkill -f`.
-- Platform limits: documented 40054005 / 40034005 handling and
-  that the active-message monthly quota was NOT verified — do
-  not promise a fixed number.
-- New "实测状态" section (2026-12-05, same-architecture
-  deployment): text send/receive, image/file send, image receive
-  verified; file receive, video, voice, group media and large
-  files NOT yet verified.
-- Patrol section: process-first check, restart per deployment
-  method, plus `qq_restart.sh` usage. Health section: PID-file
-  lookup for nohup deployments.
-
-## What was NOT changed
-- `qq_claim.py`, `qq_bind.py`, `qq_health.py`: unchanged, not in staging.
-- `hooks/`, `systemd/`, `requirements.txt`, `LICENSE`: unchanged.
-- No `qq_notify.py` / `qq_respond.py`: those are Muse-specific
-  (approval notifications, one-call responder for this VM's
-  hooks/cron) and do not belong in the upstream repo.
-- No `.env`, `owner.json`, token cache, or any AppID/AppSecret:
-  none are in staging, and none were used here.
-- No auto-ack ("收到，正在回…") was added.
-- `RESUMED` handling: unchanged — a successful Resume logs
-  RESUMED but does not rewrite health; left as-is until verified.
-- No test suite was added (neither repo has one); verification
-  below is syntax + dry-run only.
-
-## Verification done (staging only, no push, no network calls)
-- `python3 -m py_compile` passed on every `.py` in staging:
-  `qq_common.py`, `qq_gateway.py`, `qq_reply.py`, `qq_send.py`.
-- `bash -n` passed on every `.sh` in staging:
-  `qq_patrol.sh`, `qq_restart.sh`.
-- `__pycache__` cleaned after compiling.
-- No secrets, no full openids, no AppID/AppSecret in any staging file.
-- The original repo was only read as plain text; its files were
-  not run, installed, imported or executed, and were not edited
-  in place.
-
-## What still needs a live test after the push
-1. Restart the gateway with `./qq_restart.sh` and confirm READY
-   and that `data/gateway.pid` exists.
-2. Kill the gateway, run `./qq_patrol.sh`, confirm it restarts
-   (systemd deployment: service restart; nohup deployment:
-   nohup restart) and does NOT start a second gateway.
-3. Drop the gateway / reconnect and confirm Resume (op 6) is
-   attempted; if the server rejects it, confirm a fresh Identify
-   follows and READY returns.
-4. Send two workers at the same pending claim (e.g. hook + cron)
-   and confirm only one sends and the other reports
-   `already_sending` (no 40054005 duplicate).
-5. Send a file/image from QQ and confirm the inbox record has
-   no URL, correct mime, and a downloaded local file; send a
-   file from QQ (file receive was not verified in our run).
-6. Send a message, wait >5 minutes, confirm the reply path
-   reports `expired` and advances the watermark instead of
-   retrying.
+1. 用 `./qq_restart.sh` 重启网关，确认 READY 且 `data/gateway.pid` 存在，`qq_health.py` 返回 `gateway_fresh: true`。
+2. 杀掉网关再跑 `./qq_patrol.sh`，确认能重启且不会起第二个网关。
+3. 断网重连，确认先走 Resume，失败再走全新 Identify；重连退避生效，不出现重连风暴。
+4. 两个 worker 同时抢同一条消息，确认只发一次；混合连发（快捷 + 开放性）确认开放性消息不丢。
+5. 从 QQ 发图片/文件，确认收件箱记录里没有下载链接、类型正确、同名附件不互相覆盖。
+6. 消息超过 5 分钟再回复，确认返回过期并推进水位，不再重试。
+7. 扫码重绑后确认旧 token 缓存已失效；扫码中途取消/超时确认 QR 图已删、Node 子进程已退出。

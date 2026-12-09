@@ -15,6 +15,14 @@
 # pattern that cannot match this script's own command line); systemd
 # is only used when its unit is already installed, and a unit is never
 # installed while a gateway process is alive.
+#
+# B1/B8: health is judged by freshness, not just by the state string.
+# The gateway rewrites health.json on every heartbeat, so a "ready"
+# file older than ~2 heartbeat intervals means a wedged gateway.
+# Before restarting, health is written as "starting" with a
+# restarted_at timestamp, and the verify loop requires updated_at to
+# be newer than that, so a stale "ready" from the dead process can
+# never count as a successful recovery.
 set -u
 
 BRIDGE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -31,14 +39,46 @@ fi
 DRY_RUN=0
 [[ "${1:-}" == "--dry-run" ]] && DRY_RUN=1
 
-health_state() {
-  python3 - "$HEALTH_JSON" <<'PY' 2>/dev/null || echo "unknown"
-import json, sys
+# Prints "<state> <age_secs>" (age -1 when the file is missing/unreadable).
+health_state_age() {
+  python3 - "$HEALTH_JSON" <<'PY' 2>/dev/null || echo "unknown -1"
+import json, sys, time
+from datetime import datetime, timezone
 try:
-    print(json.load(open(sys.argv[1], encoding="utf-8")).get("state", "unknown"))
+    h = json.load(open(sys.argv[1], encoding="utf-8"))
+    state = h.get("state", "unknown")
+    ts = h.get("updated_at", "")
+    age = -1
+    if ts:
+        age = int(time.time() - datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp())
+    print(state, age)
 except Exception:
-    print("unknown")
+    print("unknown -1")
 PY
+}
+
+health_state() {
+  health_state_age | cut -d' ' -f1
+}
+
+health_age() {
+  health_state_age | cut -d' ' -f2
+}
+
+# Freshness bound: ~2 heartbeat intervals (gateway writes health on
+# every heartbeat, typically every ~30s).
+FRESH_SECS=120
+
+# B8: a PID only counts if its /proc cmdline actually runs the gateway.
+# A reused PID belonging to an unrelated process used to pass kill -0.
+pid_is_gateway() {
+  local pid="$1"
+  [[ -n "$pid" ]] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  if [[ -r "/proc/$pid/cmdline" ]]; then
+    tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q "qq_gateway.py" || return 1
+  fi
+  return 0
 }
 
 # A live gateway process: PID file first, pgrep as fallback. The
@@ -47,7 +87,7 @@ PY
 gateway_alive() {
   if [[ -f "$PID_FILE" ]]; then
     pid="$(tr -dc '0-9' < "$PID_FILE" || echo 0)"
-    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+    if pid_is_gateway "$pid"; then
       return 0
     fi
   fi
@@ -58,26 +98,90 @@ service_active() {
   systemctl is-active --quiet "$SERVICE" 2>/dev/null
 }
 
+# Mark a restart in health.json so the verify loop cannot be fooled
+# by a stale "ready" from the dead process. Prints restarted_at epoch.
+mark_restarting() {
+  python3 - "$HEALTH_JSON" <<'PY'
+import json, sys, time
+from datetime import datetime, timezone
+now = int(time.time())
+path = sys.argv[1]
+try:
+    h = json.load(open(path, encoding="utf-8"))
+except Exception:
+    h = {}
+h["state"] = "starting"
+h["restarted_at"] = now
+h["updated_at"] = datetime.fromtimestamp(now, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+tmp = path + ".tmp"
+open(tmp, "w", encoding="utf-8").write(json.dumps(h, indent=2))
+import os
+os.replace(tmp, path)
+print(now)
+PY
+}
+
+# True when health is ready, fresh, and newer than $1 (restarted_at).
+health_ready_after() {
+  local restarted_at="$1"
+  python3 - "$HEALTH_JSON" "$restarted_at" <<'PY' 2>/dev/null | grep -q "^ready$"
+import json, sys
+from datetime import datetime, timezone
+try:
+    h = json.load(open(sys.argv[1], encoding="utf-8"))
+    if h.get("state") != "ready":
+        raise SystemExit(1)
+    ts = h.get("updated_at", "")
+    upd = datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+    if upd > float(sys.argv[2]):
+        print("ready")
+        raise SystemExit(0)
+    raise SystemExit(1)
+except SystemExit:
+    raise
+except Exception:
+    raise SystemExit(1)
+PY
+}
+
 state="$(health_state)"
-if [[ "$state" == "ready" ]] && gateway_alive; then
-  echo "ok: gateway ready, process alive"
+age="$(health_age)"
+if [[ "$state" == "ready" ]] && [[ "$age" != "-1" ]] && [[ "$age" -lt "$FRESH_SECS" ]] && gateway_alive; then
+  echo "ok: gateway ready, process alive, health age ${age}s"
   exit 0
 fi
 
-echo "down: health_state=${state} gateway_alive=$(gateway_alive && echo yes || echo no) service_active=$(service_active && echo yes || echo no) unit_present=$([[ -f "$UNIT_DST" ]] && echo yes || echo no)"
+echo "down: health_state=${state} health_age=${age}s gateway_alive=$(gateway_alive && echo yes || echo no) service_active=$(service_active && echo yes || echo no) unit_present=$([[ -f "$UNIT_DST" ]] && echo yes || echo no)"
 
 if [[ "$DRY_RUN" == "1" ]]; then
   echo "dry-run: no changes made"
   exit 1
 fi
 
+# B8: kill/start is guarded by a restart lock so two concurrent
+# patrol/restart runs cannot start a second gateway.
+exec 9>"${BRIDGE_DIR}/data/restart.lock"
+if ! flock -n 9; then
+  echo "fail: another restart is already in progress"
+  exit 1
+fi
+
+restarted_at="$(mark_restarting)"
+
 # If a process is somehow alive but unhealthy, stop it by PID file
 # only — never pkill -f, which matches the calling shell.
 if gateway_alive; then
   if [[ -f "$PID_FILE" ]]; then
     pid="$(tr -dc '0-9' < "$PID_FILE" || echo 0)"
-    [[ -n "$pid" ]] && kill "$pid" 2>/dev/null || true
-    sleep 2
+    if [[ -n "$pid" ]] && pid_is_gateway "$pid"; then
+      kill "$pid" 2>/dev/null || true
+      # B8: wait up to 10s, then SIGKILL (patrol used to sleep only 2s).
+      for _ in $(seq 1 10); do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 1
+      done
+      kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null || true
+    fi
   else
     echo "fail: gateway process alive but unhealthy and no PID file; refusing to guess which process to kill"
     exit 1
@@ -94,10 +198,11 @@ else
   echo "$!" > "$PID_FILE"
 fi
 
-# Verify: gateway writes ready on READY; poll up to ~30s.
+# Verify: gateway writes ready on READY; poll up to ~30s. The health
+# timestamp must be newer than the restart mark (B8).
 for _ in $(seq 1 15); do
   sleep 2
-  if [[ "$(health_state)" == "ready" ]] && gateway_alive; then
+  if health_ready_after "$restarted_at" && gateway_alive; then
     echo "recovered: gateway ready, process alive"
     exit 0
   fi

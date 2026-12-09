@@ -83,17 +83,25 @@ def main() -> int:
     if args.content_file:
         content = Path(args.content_file).read_text(encoding="utf-8")
 
-    media_kind = ""
-    media_path = ""
-    for k in ("image", "video", "voice", "file"):
-        v = getattr(args, k)
-        if v:
-            media_kind, media_path = k, v
-            break
+    # A5: more than one media kind is an explicit error, not a silent
+    # drop of all but the first. Previously image + file sent only the
+    # image and the file was lost without a word.
+    media_set = [(k, getattr(args, k)) for k in ("image", "video", "voice", "file") if getattr(args, k)]
+    if len(media_set) > 1:
+        print(json.dumps({"ok": False, "error": "only one media kind per message: " +
+                          ", ".join(k for k, _ in media_set)}, ensure_ascii=False))
+        return 2
+    media_kind, media_path = media_set[0] if media_set else ("", "")
 
     body: dict = {}
     if media_kind:
-        file_info = upload_media(args.type, args.target, media_kind, Path(media_path))
+        try:
+            file_info = upload_media(args.type, args.target, media_kind, Path(media_path))
+        except RuntimeError as e:
+            # A5: upload failure reports only code/message, and
+            # qq_reply.py must not retry it (that would re-upload).
+            print(json.dumps({"ok": False, "error": f"media upload failed: {e}"}, ensure_ascii=False))
+            return 1
         body = {"msg_type": 7, "media": {"file_info": file_info}}
         if content:
             body["content"] = content
@@ -109,7 +117,9 @@ def main() -> int:
     resp = api_post(_target_path(args.type, args.target, "messages"), body)
     msg_id = resp.get("id", "")
     if not msg_id:
-        print(json.dumps({"ok": False, "response": resp}, ensure_ascii=False))
+        # A5: only the platform code/message, never the raw response body.
+        print(json.dumps({"ok": False, "code": resp.get("code"),
+                          "message": resp.get("message")}, ensure_ascii=False))
         return 1
     print(json.dumps({"ok": True, "id": msg_id, "timestamp": resp.get("timestamp", "")}, ensure_ascii=False))
     return 0

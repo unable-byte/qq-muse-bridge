@@ -35,7 +35,10 @@ What other projects do, and what we borrow
 What this worker does / does NOT do
 --------------------------------------
 * Polls inbox.jsonl every --interval seconds (default 2s in daemon mode).
-* Claims via qq_claim.py (flock + processed.txt, same as the Hook).
+* Peek first, claim second (A1): it reads unprocessed wake records
+  without claiming, and only calls qq_claim.py when every record in
+  the cycle is fast-path / image / expired. Open-ended records are
+  never claimed, so the Hook worker can claim them at once.
 * FAST_PATH only: ping / greetings / status words -> instant text reply
   via qq_reply.py. No model call, no new secrets.
 * IMAGE_PATH: if data/avatar.json exists and points at a readable image
@@ -46,6 +49,10 @@ What this worker does / does NOT do
 * Everything else: leaves pending_reply.json untouched for Muse (the
   Hook will wake Muse), prints needs_agent, and does NOT advance the
   watermark. So a complex question is never answered with a canned line.
+  Mixed bursts (A2): if any record in a claim needs Muse, the worker
+  answers nothing in that cycle. Expired-only claims go through
+  qq_reply.py --skip. Captions use a per-claim unique temp file (A6),
+  never a shared /tmp/qq_reply.txt.
 * --dry-run: reports what it *would* do, claims nothing, sends nothing.
 * --once: one poll cycle, then exit (useful for a cron fallback).
 
@@ -60,8 +67,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -77,12 +86,38 @@ FAST_PATH = {
     "ping": "pong，网关在线 ✨",
     "pong": "pong，网关在线 ✨",
     "你好": "你好呀，我是 sexy，在 QQ 上收到你啦 ✨",
+    "你好呀": "你好呀，我是 sexy，在 QQ 上收到你啦 ✨",
+    "你好啊": "你好呀，我是 sexy，在 QQ 上收到你啦 ✨",
     "hello": "你好呀，我是 sexy，在 QQ 上收到你啦 ✨",
     "hi": "你好呀，我是 sexy，在 QQ 上收到你啦 ✨",
     "在吗": "在呀，刚收到你的消息 ✨",
     "在么": "在呀，刚收到你的消息 ✨",
-    "状态": "网关 READY，机器人 jjmuse 在线，收发都通 ✨",
 }
+
+# Trailing punctuation stripped before fast-path lookup (A8).
+_TRAILING_PUNCT = "。！？!?.,，、；： \t"
+
+
+def normalize_content(content: str) -> str:
+    """Normalise a message for fast-path lookup: strip whitespace and
+    trailing punctuation, lower-case. '你好！' and '在吗？' then match."""
+    return (content or "").strip().rstrip(_TRAILING_PUNCT).strip().lower()
+
+
+def bot_name() -> str:
+    """Bot name from data/health.json, never hard-coded (A8)."""
+    try:
+        return str(json.loads((DATA_DIR / "health.json").read_text(encoding="utf-8")).get("bot") or "jjmuse")
+    except Exception:
+        return "jjmuse"
+
+
+def fast_reply_for(content: str) -> str | None:
+    """Fast-path reply text for a message, or None if not fast-path."""
+    norm = normalize_content(content)
+    if norm == "状态":
+        return f"网关 READY，机器人 {bot_name()} 在线，收发都通 ✨"
+    return FAST_PATH.get(norm)
 
 IMAGE_WORDS = ("形象", "头像", "图片", "照片", "发图")
 # Passive reply window is ~300s; keep 60s of headroom.
@@ -112,80 +147,199 @@ def avatar_path() -> Path | None:
     return p if p.is_file() else None
 
 
+def _run_subprocess(cmd: list[str], timeout: float) -> subprocess.CompletedProcess | None:
+    """Run a subprocess, returning None on timeout instead of raising (A3)."""
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, cwd=BRIDGE_DIR)
+    except subprocess.TimeoutExpired:
+        return None
+
+
 def run_claim() -> dict:
-    out = subprocess.run(
-        [str(VENV_PY), str(BRIDGE_DIR / "qq_claim.py")],
-        capture_output=True, text=True, timeout=30, cwd=BRIDGE_DIR,
-    )
+    out = _run_subprocess([str(VENV_PY), str(BRIDGE_DIR / "qq_claim.py")], timeout=30)
+    if out is None:
+        return {"status": "claim_failed", "error": "claim timed out after 30s"}
     try:
         return json.loads(out.stdout.strip().splitlines()[-1])
     except Exception:
         return {"status": "claim_failed", "stdout": out.stdout, "stderr": out.stderr}
 
 
-def run_reply(content: str | None, image: Path | None = None) -> dict:
-    cmd = [str(VENV_PY), str(BRIDGE_DIR / "qq_reply.py")]
-    if image is not None:
-        cmd += ["--image", str(image)]
-        if content:
-            cmd += ["--content-file", "/tmp/qq_reply.txt"]
-    else:
-        Path("/tmp/qq_reply.txt").write_text(content or "", encoding="utf-8")
-        cmd += ["--content-file", "/tmp/qq_reply.txt"]
-    out = subprocess.run(cmd, capture_output=True, text=True, timeout=60, cwd=BRIDGE_DIR)
+def release_claim() -> bool:
+    """Release a pending claim without advancing the watermark (A1).
+
+    Used when the worker claimed records it then decided belong to Muse:
+    delete pending_reply.json under the claim lock so the Hook worker can
+    claim immediately instead of waiting out the 180s stale window.
+    """
+    import fcntl
+
+    pending = DATA_DIR / "pending_reply.json"
+    lock_path = DATA_DIR / "claim.lock"
     try:
-        return json.loads(out.stdout.strip().splitlines()[-1])
+        with open(lock_path, "w", encoding="utf-8") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                return False
+            pending.unlink(missing_ok=True)
+            return True
     except Exception:
-        return {"status": "reply_failed", "stdout": out.stdout, "stderr": out.stderr}
+        return False
+
+
+def run_reply(content: str | None, image: Path | None = None) -> dict:
+    """Send one reply via qq_reply.py (A6).
+
+    The caption is always written first, to a per-claim unique temp
+    file that is deleted after the send. The old shared
+    /tmp/qq_reply.txt is never used: an image reply previously reused
+    whatever stale caption the last run left there.
+    """
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=str(DATA_DIR),
+                                         prefix="qq_reply_", suffix=".txt",
+                                         delete=False) as tmp:
+            tmp.write(content or "")
+            tmp_path = Path(tmp.name)
+        cmd = [str(VENV_PY), str(BRIDGE_DIR / "qq_reply.py"),
+               "--content-file", str(tmp_path)]
+        if image is not None:
+            cmd += ["--image", str(image)]
+        out = _run_subprocess(cmd, timeout=60)
+        if out is None:
+            return {"status": "reply_failed", "error": "reply timed out after 60s"}
+        try:
+            return json.loads(out.stdout.strip().splitlines()[-1])
+        except Exception:
+            return {"status": "reply_failed", "stdout": out.stdout, "stderr": out.stderr}
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
+def _read_processed() -> int:
+    try:
+        return int((DATA_DIR / "processed.txt").read_text(encoding="utf-8").strip() or 0)
+    except Exception:
+        return 0
+
+
+def _peek_records() -> list[dict]:
+    """Read unprocessed wake records WITHOUT claiming (A1).
+
+    Peek is read-only: it never writes pending_reply.json, so a
+    needs_agent record stays claimable by the Hook worker at once.
+    """
+    inbox = DATA_DIR / "inbox.jsonl"
+    if not inbox.exists():
+        return []
+    try:
+        lines = inbox.read_text(encoding="utf-8").splitlines()
+    except Exception:
+        return []
+    processed = _read_processed()
+    records = []
+    for line in lines[processed:]:
+        try:
+            rec = json.loads(line)
+        except Exception:
+            continue
+        if rec.get("wake"):
+            records.append(rec)
+    return records
+
+
+def _classify(rec: dict, now: float) -> tuple[str, str | None, Path | None]:
+    """Classify one record: (kind, reply_text, image_path).
+
+    kind is one of fast / image / expired / needs_agent.
+    """
+    content = (rec.get("content") or "").strip()
+    age = now - float(rec.get("received_epoch") or now)
+    if age > MAX_AGE_SECS:
+        return "expired", None, None
+    fast = fast_reply_for(content)
+    if fast is not None:
+        return "fast", fast, None
+    if any(w in content for w in IMAGE_WORDS):
+        img = avatar_path()
+        if img is not None:
+            return "image", "这是我的形象 ✨", img
+        return "needs_agent", None, None
+    return "needs_agent", None, None
+
+
+def _conv_key(rec: dict) -> str:
+    if str(rec.get("event", "")).startswith("GROUP"):
+        return f"group:{rec.get('group_openid', '')}"
+    return f"c2c:{rec.get('user_openid', '')}"
 
 
 def one_cycle(dry_run: bool) -> dict:
     started = time.time()
+    now = time.time()
+    # A1: peek first. Only claim when the cycle can finish by itself.
+    peeked = _peek_records()
+    if not peeked:
+        return {"action": "idle", "claim": "empty",
+                "elapsed_ms": int((time.time() - started) * 1000)}
+    kinds = [_classify(rec, now) for rec in peeked]
+    results = []
+    for rec, (kind, _text, _img) in zip(peeked, kinds):
+        results.append({"trace": trace_id(rec.get("id", "")), "action": kind})
+    if any(kind == "needs_agent" for kind, _, _ in kinds):
+        # A2: a mixed burst stays whole. If the worker answered the fast
+        # part, qq_reply.py would advance the watermark for the whole
+        # claim and the open-ended message would be silently lost.
+        return {"action": "needs_agent", "count": len(peeked), "results": results,
+                "elapsed_ms": int((time.time() - started) * 1000)}
+    convs = {_conv_key(rec) for rec in peeked}
+    if len(convs) > 1:
+        # One qq_reply.py call sends the same text to every
+        # conversation; a multi-conversation fast burst is left to Muse
+        # rather than answered with the wrong text somewhere.
+        return {"action": "needs_agent", "count": len(peeked),
+                "reason": "multi_conversation_fast_burst", "results": results,
+                "elapsed_ms": int((time.time() - started) * 1000)}
+    if dry_run:
+        return {"action": "would_claim", "count": len(peeked), "results": results,
+                "elapsed_ms": int((time.time() - started) * 1000)}
     claimed = run_claim()
     if claimed.get("status") != "claimed":
         return {"action": "idle", "claim": claimed.get("status", "unknown"),
                 "elapsed_ms": int((time.time() - started) * 1000)}
     records = claimed.get("records", [])
-    results = []
-    for rec in records:
-        tid = trace_id(rec.get("id", ""))
-        content = (rec.get("content") or "").strip()
-        age = time.time() - float(rec.get("received_epoch") or time.time())
-        # 1) Expired passive window: do not try to send, leave it for
-        #    Muse to report honestly instead of faking a reply.
-        if age > MAX_AGE_SECS:
-            results.append({"trace": tid, "action": "expired_window",
-                            "age_secs": round(age)})
-            log_event({"trace": tid, "stage": "expired_window", "age_secs": round(age)})
-            continue
-        # 2) Fast path.
-        fast = FAST_PATH.get(content) or FAST_PATH.get(content.lower())
-        if fast:
-            if dry_run:
-                results.append({"trace": tid, "action": "would_fast_reply", "content": content})
-            else:
-                sent = run_reply(fast)
-                results.append({"trace": tid, "action": "fast_reply", "sent": sent,
-                                "elapsed_ms": int((time.time() - started) * 1000)})
-                log_event({"trace": tid, "stage": "fast_reply", "status": sent.get("status")})
-            continue
-        # 3) Avatar / image request, only if an avatar file is configured.
-        if any(w in content for w in IMAGE_WORDS):
-            img = avatar_path()
-            if img is None:
-                results.append({"trace": tid, "action": "needs_agent",
-                                "reason": "avatar_not_configured"})
-                continue
-            if dry_run:
-                results.append({"trace": tid, "action": "would_image_reply", "image": str(img)})
-            else:
-                sent = run_reply("这是我的形象 ✨", image=img)
-                results.append({"trace": tid, "action": "image_reply", "sent": sent})
-                log_event({"trace": tid, "stage": "image_reply", "status": sent.get("status")})
-            continue
-        # 4) Open-ended: leave pending for Muse via the Hook.
-        results.append({"trace": tid, "action": "needs_agent", "content_len": len(content)})
-    return {"action": "cycle", "count": len(records), "results": results,
+    # Re-classify after claiming: a needs_agent record that appeared
+    # in the race is released at once instead of blocking Muse 180s.
+    now = time.time()
+    kinds = [_classify(rec, now) for rec in records]
+    if any(kind == "needs_agent" for kind, _, _ in kinds):
+        release_claim()
+        return {"action": "needs_agent", "count": len(records),
+                "reason": "released_after_claim",
+                "elapsed_ms": int((time.time() - started) * 1000)}
+    if all(kind == "expired" for kind, _, _ in kinds):
+        # D2: expired records go through qq_reply.py --skip, which
+        # advances the watermark as expired. No pending claim is left.
+        out = _run_subprocess([str(VENV_PY), str(BRIDGE_DIR / "qq_reply.py"), "--skip"], timeout=60)
+        status = "expired_skipped"
+        if out is not None:
+            try:
+                status = json.loads(out.stdout.strip().splitlines()[-1]).get("status", status)
+            except Exception:
+                pass
+        return {"action": "expired_skipped", "count": len(records), "reply_status": status,
+                "elapsed_ms": int((time.time() - started) * 1000)}
+    # Pure fast/image claim, one conversation: answer with the latest
+    # record's reply (qq_reply.py sends one reply per conversation).
+    kind, text, img = kinds[-1]
+    sent = run_reply(text, image=img)
+    action = "image_reply" if kind == "image" else "fast_reply"
+    log_event({"trace": trace_id(records[-1].get("id", "")), "stage": action,
+               "status": sent.get("status")})
+    return {"action": action, "count": len(records), "sent": sent,
             "elapsed_ms": int((time.time() - started) * 1000)}
 
 

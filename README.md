@@ -10,7 +10,7 @@
 
 - **新增官方机器人扫码绑定**：`qq_qr_bind.py` + `qr/qq_qr_bridge.mjs`，用腾讯官方 `@tencent-connect/qqbot-connector@1.2.0` 的 `startQrConnect`。手机 QQ 扫码绑定已有机器人，不用手填 AppID/AppSecret，不走个人号扫码登录。凭据写本机 `.env`（600），扫码者预绑定为主人。二维码过期自动刷新，直到扫码成功或主动取消。
 - **新增快捷回复**：`qq_worker.py`，ping / 问候等确定性消息 2 秒内直回，开放性问题留给 Muse；超过 240 秒不再发（5 分钟被动窗口留余量）；形象请求只在 `data/avatar.json` 配好图片时发图。详见 `OPTIMIZATION.md`。
-- **Hook 注册提醒**：Hook 脚本只放在 `hooks/` 里不等于已注册，必须在 Muse 里实际注册并启用，否则消息只进收件箱、不会唤醒 Muse。脚本默认部署路径是 `~/qq-muse-bridge`，实际路径不同时必须用 `QQ_BRIDGE_DIR` 指过去。
+- **Hook 注册提醒**：Hook 脚本只放在 `hooks/` 里不等于已注册，必须在 Muse 里实际注册并启用，否则消息只进收件箱、不会唤醒 Muse。脚本默认部署路径是 `~/workspace/qq-muse-bridge`，实际路径不同时必须用 `QQ_BRIDGE_DIR` 指过去。
 - 网关断线重连先试 Resume（op 6），失败再重新 Identify。
 - 回复发送全程持锁，`40054005` 视为已发出、`40034005` 视为窗口过期不再死重试。
 - ack 序号只在 300 秒被动窗口内有效，过期不再逼出错误的 seq 2。
@@ -77,13 +77,23 @@ QQ 鉴权是 AppID + AppSecret 双密钥，在请求体里换 access_token。本
 
 ## 部署步骤
 
-以下以部署到 `/opt/qq-muse-bridge` 为例，请替换为你的实际路径。
+以下命令都用 `$BRIDGE_DIR` 表示部署目录：先把它设成你的实际路径（例如 `/opt/qq-muse-bridge` 或 `~/workspace/qq-muse-bridge`），之后全文照抄即可，不用再逐处替换。
+
+```bash
+export BRIDGE_DIR=/opt/qq-muse-bridge   # 改成你的实际路径
+```
+
+**路径检查清单（部署前先对一遍）**：
+
+1. `echo $BRIDGE_DIR` 打印的是你实际放代码的目录；
+2. Hook 的 `QQ_BRIDGE_DIR` 环境变量和 `$BRIDGE_DIR` 是同一个目录；
+3. systemd 单元里的 `@BRIDGE_DIR@` 已替换成同一个目录（只在用 systemd 时）。
 
 1. 准备代码与依赖：
 
    ```bash
-   git clone <本仓库地址> /opt/qq-muse-bridge
-   cd /opt/qq-muse-bridge
+   git clone <本仓库地址> "$BRIDGE_DIR"
+   cd "$BRIDGE_DIR"
    python3 -m venv .venv
    .venv/bin/pip install -r requirements.txt
    ```
@@ -129,7 +139,8 @@ QQ 鉴权是 AppID + AppSecret 双密钥，在请求体里换 access_token。本
 5. 安装 systemd 常驻服务（可选，见「巡检」说明）：
 
    ```bash
-   # 先把 systemd/qq-gateway.service 里的 /opt/qq-muse-bridge 改成实际路径
+   # 先把 systemd/qq-gateway.service 里的 @BRIDGE_DIR@ 替换成 $BRIDGE_DIR
+   sed -i "s|@BRIDGE_DIR@|$BRIDGE_DIR|g; s|@DEPLOY_USER@|$(whoami)|g" systemd/qq-gateway.service
    cp systemd/qq-gateway.service /etc/systemd/system/
    systemctl daemon-reload
    systemctl enable --now qq-gateway.service
@@ -144,10 +155,10 @@ QQ 鉴权是 AppID + AppSecret 双密钥，在请求体里换 access_token。本
 
    - 把 `hooks/qq-inbox-watch.sh` 注册为收件唤醒 Hook（建议 5 秒轮询），干跑通过后再启用；
    - 把 `hooks/qq-gateway-patrol.sh` 注册为巡检 Hook（建议 60 秒轮询），干跑通过后再启用；
-   - 两个 Hook 都通过环境变量 `QQ_BRIDGE_DIR` 定位部署目录（默认 `~/qq-muse-bridge`），请按实际路径设置，例如部署在 `~/workspace/qq-muse-bridge` 时就设成这个路径；
+   - 两个 Hook 都通过环境变量 `QQ_BRIDGE_DIR` 定位部署目录（默认 `~/workspace/qq-muse-bridge`），请按实际路径设置，例如 `QQ_BRIDGE_DIR="$BRIDGE_DIR"`；
    - 注册后用干跑验证：收件箱有未处理消息时应 wake，没有时应 silent；巡检健康时应 silent。
 
-   快捷回复（可选）：`.venv/bin/python qq_worker.py --once --dry-run` 先看它会怎么回，确认后再跑。确定性消息（ping / 问候）由它直回，开放性问题仍留给 Muse；超过 240 秒的消息不再发，形象请求只在 `data/avatar.json` 配好图片时发图。
+   快捷回复（可选）：`.venv/bin/python qq_worker.py --once --dry-run` 先看它会怎么回，确认后再跑。确定性消息（ping / 问候）由它直回，开放性问题仍留给 Muse；超过 240 秒的消息不再发，形象请求只在 `data/avatar.json` 配好图片时发图。常驻监督：不设 cron 扫 worker——收件唤醒 Hook（5 秒轮询）就是主路，开放性消息由它唤醒 Muse 回复；worker 只是可选的手动工具，需要时跑 `qq_worker.py --once`。过期记录走 `qq_reply.py --skip` 推进水位，不留待处理的认领。
 
 7. 验收：私聊文本、Markdown、图片、文件各发一条，以接口返回消息 id 为准；再杀一次网关进程，确认巡检/常驻方式能自动拉起并重新 READY。重启网关请用 `./qq_restart.sh`，不要用 `pkill -f qq_gateway.py`（该模式会匹配到执行它的 shell 自身）。
 
