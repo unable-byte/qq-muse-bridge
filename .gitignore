@@ -28,3 +28,7 @@ inbox_media/
 .DS_Store
 *.swp
 *~
+
+# Node
+node_modules/
+qr/node_modules/
