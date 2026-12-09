@@ -8,6 +8,9 @@
 
 ## 本次更新（见 PATCH_NOTES.md）
 
+- **新增官方机器人扫码绑定**：`qq_qr_bind.py` + `qr/qq_qr_bridge.mjs`，用腾讯官方 `@tencent-connect/qqbot-connector@1.2.0` 的 `startQrConnect`。手机 QQ 扫码绑定已有机器人，不用手填 AppID/AppSecret，不走个人号扫码登录。凭据写本机 `.env`（600），扫码者预绑定为主人。二维码过期自动刷新，直到扫码成功或主动取消。
+- **新增快捷回复**：`qq_worker.py`，ping / 问候等确定性消息 2 秒内直回，开放性问题留给 Muse；超过 240 秒不再发（5 分钟被动窗口留余量）；形象请求只在 `data/avatar.json` 配好图片时发图。详见 `OPTIMIZATION.md`。
+- **Hook 注册提醒**：Hook 脚本只放在 `hooks/` 里不等于已注册，必须在 Muse 里实际注册并启用，否则消息只进收件箱、不会唤醒 Muse。脚本默认部署路径是 `~/qq-muse-bridge`，实际路径不同时必须用 `QQ_BRIDGE_DIR` 指过去。
 - 网关断线重连先试 Resume（op 6），失败再重新 Identify。
 - 回复发送全程持锁，`40054005` 视为已发出、`40034005` 视为窗口过期不再死重试。
 - ack 序号只在 300 秒被动窗口内有效，过期不再逼出错误的 seq 2。
@@ -18,11 +21,13 @@
 ## 架构
 
 ```
+扫码绑定（首次）：手机 QQ 扫码 -> qq_qr_bind.py -> .env（AppID/AppSecret）+ data/owner.json（预绑定扫码者）
+
 QQ 私聊 / 群 @机器人
   -> QQ 网关（WebSocket，intents 1<<25）
   -> qq_gateway.py 常驻进程（附件立即下载到本地）
   -> data/inbox.jsonl（本地收件队列）
-  -> Hook 轮询（只查文件，不调用模型）
+  -> 快捷回复：qq_worker.py（确定性消息直回）或 Hook 轮询（只查文件，不调用模型）
   -> 唤醒 Muse（原子认领：flock + processed.txt 水位，连发合并成一轮）
   -> qq_reply.py / qq_send.py 回复（被动回复带 msg_id + msg_seq）
 ```
@@ -36,7 +41,11 @@ QQ 私聊 / 群 @机器人
 | `qq_claim.py` | 原子认领待回消息（防重复唤醒、连发合并） |
 | `qq_reply.py` | 发送 Muse 的正式回复（按会话合并、msg_seq 协调、发送全程持锁、失败分类处理） |
 | `qq_send.py` | 独立发送工具（文本/Markdown/图片/文件，上传前校验文件） |
-| `qq_bind.py` | 打开主人绑定窗口 |
+| `qq_bind.py` | 打开主人绑定窗口（10 分钟内第一位私聊者成为主人） |
+| `qq_qr_bind.py` | 官方机器人扫码绑定：生成二维码，扫码后自动写 `.env` 并预绑定扫码者为主人 |
+| `qr/qq_qr_bridge.mjs` | 扫码绑定的 Node 桥：调 `@tencent-connect/qqbot-connector` 的 `startQrConnect` |
+| `qq_worker.py` | 快捷回复 worker：确定性消息直回，开放性问题留给 Muse，带追踪日志 |
+| `OPTIMIZATION.md` | 优化记录：自动唤醒失效的根因、参考项目、改动与验证 |
 | `qq_health.py` | 健康检查（网关状态、积压、绑定状态，不打印密钥） |
 | `qq_patrol.sh` | 代码巡检：先查网关进程，掉线再按部署方式（systemd 或 nohup）重启验证 |
 | `qq_restart.sh` | 安全重启网关：只按 PID 文件杀进程，再启动并验证 ready |
@@ -49,6 +58,7 @@ QQ 私聊 / 群 @机器人
 - Python 3.10+，可创建虚拟环境
 - 一台可常驻运行的 Linux 主机（网关需要长期在线，见「平台限制」）
 - QQ 开放平台账号，并已创建机器人（见下一步）
+- 如用扫码绑定：Node.js 18+（`qr/` 下的官方连接器需要）
 - 如需自动唤醒 Muse：Muse 环境及其 Hook 运行时（`hooks/` 下脚本依赖它；不使用 Muse 时可只用网关 + 队列，自行对接消费端）
 
 ## QQ 开放平台设置（q.qq.com）
@@ -78,7 +88,21 @@ QQ 鉴权是 AppID + AppSecret 双密钥，在请求体里换 access_token。本
    .venv/bin/pip install -r requirements.txt
    ```
 
-2. 配置凭据：
+2. 配置凭据（二选一，推荐扫码）：
+
+   **方式 A：扫码绑定（推荐）**
+
+   ```bash
+   cd qr && npm install && cd ..
+   .venv/bin/python qq_qr_bind.py
+   # 终端显示二维码（也存到 data/qr_bind.png），用手机 QQ 扫码，
+   # 选要绑定的已有机器人并确认。成功后自动写 .env（600），
+   # 并把扫码者预绑定为主人（data/owner.json）。
+   # 二维码过期会自动刷新；扫码绑定的是已有机器人，不会新建机器人，
+   # 也不是个人号扫码登录。
+   ```
+
+   **方式 B：手动填 AppID/AppSecret**
 
    ```bash
    cp .env.example .env
@@ -94,6 +118,8 @@ QQ 鉴权是 AppID + AppSecret 双密钥，在请求体里换 access_token。本
    ```
 
 4. 绑定主人（唯一白名单用户）：
+
+   扫码绑定已预绑定扫码者，跳过这一步。手动填凭据时才需要：
 
    ```bash
    .venv/bin/python qq_bind.py
@@ -114,9 +140,14 @@ QQ 鉴权是 AppID + AppSecret 双密钥，在请求体里换 access_token。本
 
 6. 注册 Muse Hook（使用 Muse 时）：
 
+   **只把脚本放在 `hooks/` 里不等于已注册，必须在 Muse 里实际注册并启用**，否则消息只进收件箱、不会唤醒 Muse。曾经就因此出现过“收到了但没回”：网关 READY、收件箱有 `wake=true` 的消息，但 Muse 的 Hook 列表是空的。
+
    - 把 `hooks/qq-inbox-watch.sh` 注册为收件唤醒 Hook（建议 5 秒轮询），干跑通过后再启用；
    - 把 `hooks/qq-gateway-patrol.sh` 注册为巡检 Hook（建议 60 秒轮询），干跑通过后再启用；
-   - 两个 Hook 都通过环境变量 `QQ_BRIDGE_DIR` 定位部署目录（默认 `~/qq-muse-bridge`），请按实际路径设置。
+   - 两个 Hook 都通过环境变量 `QQ_BRIDGE_DIR` 定位部署目录（默认 `~/qq-muse-bridge`），请按实际路径设置，例如部署在 `~/workspace/qq-muse-bridge` 时就设成这个路径；
+   - 注册后用干跑验证：收件箱有未处理消息时应 wake，没有时应 silent；巡检健康时应 silent。
+
+   快捷回复（可选）：`.venv/bin/python qq_worker.py --once --dry-run` 先看它会怎么回，确认后再跑。确定性消息（ping / 问候）由它直回，开放性问题仍留给 Muse；超过 240 秒的消息不再发，形象请求只在 `data/avatar.json` 配好图片时发图。
 
 7. 验收：私聊文本、Markdown、图片、文件各发一条，以接口返回消息 id 为准；再杀一次网关进程，确认巡检/常驻方式能自动拉起并重新 READY。重启网关请用 `./qq_restart.sh`，不要用 `pkill -f qq_gateway.py`（该模式会匹配到执行它的 shell 自身）。
 
@@ -133,7 +164,17 @@ QQ 鉴权是 AppID + AppSecret 双密钥，在请求体里换 access_token。本
 - 群里手打「@名字」不算，必须从成员列表点选 @机器人。
 - 语音发送只收 silk 格式；需要转码时请如实告知用户，不要假装已发送。
 
-## 实测状态（本次验证，2026-12-05）
+## 实测状态
+
+### 本次验证（2026-12-09）
+
+- 扫码绑定：通过，官方连接器 `@tencent-connect/qqbot-connector@1.2.0`，扫码后凭据自动写 `.env`，扫码者预绑定为主人。
+- 网关：READY，机器人 `jjmuse`，健康检查退出码 0。
+- 文本私聊收发：通过，2 条消息全部处理，积压 0；第一条“你好”由 Muse 回复，第二条由 Hook 唤醒后回复。
+- 发图片：通过，头像图已发给主人并确认收到。
+- Hook 注册：`qq-inbox-watch`（5 秒）与 `qq-gateway-patrol`（60 秒）干跑 + live 轮询均验证通过。
+
+### 更早验证（2026-12-05，另一台同架构部署）
 
 以下是在另一台同架构部署上的实测结果，供参考，换环境请自己再跑一遍验收：
 
