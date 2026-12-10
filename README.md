@@ -11,7 +11,8 @@
 - **新增官方机器人扫码绑定**：`qq_qr_bind.py` + `qr/qq_qr_bridge.mjs`，用腾讯官方 `@tencent-connect/qqbot-connector@1.2.0` 的 `startQrConnect`。手机 QQ 扫码绑定已有机器人，不用手填 AppID/AppSecret，不走个人号扫码登录。凭据写本机 `.env`（600），扫码者预绑定为主人。二维码过期自动刷新，直到扫码成功或主动取消。
 - **新增快捷回复**：`qq_worker.py`，ping / 问候等确定性消息 2 秒内直回，开放性问题留给 Muse；超过 240 秒不再发（5 分钟被动窗口留余量）；形象请求只在 `data/avatar.json` 配好图片时发图。详见 `OPTIMIZATION.md`。
 - **Hook 注册提醒**：Hook 脚本只放在 `hooks/` 里不等于已注册，必须在 Muse 里实际注册并启用，否则消息只进收件箱、不会唤醒 Muse。脚本默认部署路径是 `~/workspace/qq-muse-bridge`，实际路径不同时必须用 `QQ_BRIDGE_DIR` 指过去。
-- 网关断线重连先试 Resume（op 6），失败再重新 Identify。
+- 网关断线重连先试 Resume（op 6），失败再重新 Identify。Resume 成功时也刷新健康状态：bot 名从上一次 `health.json` 恢复，否则 resumed 会话收不到 READY，健康里的 bot 为空、状态变旧。
+- 巡检/重启拉起网关时关闭 fd 9（`9>&-`），不让网关子进程一直占着 restart lock。
 - 回复发送全程持锁，`40054005` 视为已发出、`40034005` 视为窗口过期不再死重试。
 - ack 序号只在 300 秒被动窗口内有效，过期不再逼出错误的 seq 2。
 - 巡检先查网关进程（PID 文件 / pgrep），不再把正常运行的 nohup 网关误判为掉线、再装一个 systemd 单元起第二个网关。
@@ -226,7 +227,7 @@ export BRIDGE_DIR=/opt/qq-muse-bridge   # 改成你的实际路径
 
 巡检先查网关进程（PID 文件，没有则用 pgrep），健康且进程在即为正常；掉线时，如果 systemd 单元已安装就重启服务，否则用 nohup 重新拉起。不要在 nohup 网关活着时装 systemd 单元，那会起第二个网关。
 
-在 Muse 中建议用 `hooks/qq-gateway-patrol.sh` 定时运行巡检：健康或自愈成功保持静默，只有自动恢复失败才唤醒 Muse 报告（30 分钟节流防重复唤醒）。不使用 Muse 时，也可用 systemd timer / cron 定时运行 `qq_patrol.sh`，并对非零退出做告警。
+在 Muse 中建议用 `hooks/qq-gateway-patrol.sh` 定时运行巡检：健康或自愈成功保持静默，只有自动恢复失败才唤醒 Muse 报告（首次失败即唤醒，重复唤醒 10 分钟节流防重复）。不使用 Muse 时，也可用 systemd timer / cron 定时运行 `qq_patrol.sh`，并对非零退出做告警。
 
 重启网关：
 

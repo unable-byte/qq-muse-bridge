@@ -34,7 +34,8 @@
 
 - **PR #1（2026-12-09 合并，`1e21b071a88617181fbf77879aad1aaae6440031`）**：官方机器人扫码绑定（`qq_qr_bind.py` + `qr/qq_qr_bridge.mjs`，`@tencent-connect/qqbot-connector@1.2.0`）、Hook 自动唤醒修复（`qq-inbox-watch.sh` 每 5 秒、`qq-gateway-patrol.sh` 每 60 秒，实际注册进 Muse）、快捷回复 `qq_worker.py` 与 `OPTIMIZATION.md`。分支 `feat/qr-bind-and-auto-wake`，提交 `fe48bb2533d10d59160e8bd7ccc4d868fe613283`，基于 main `90cc833`，10 个文件、+757 行。
 - **PR #2（2026-12-09 合并，`c9db2e9d72edb127487346ca6c32323d820b35a4`）**：README 更新——扫码绑定写成推荐方式，补了 `qq_worker.py` 和“Hook 必须实际注册”的提醒，补了 2026-12-09 实测状态。
-- **优化轮（2026-12-09，见 `OPTIMIZATION_TODO.md` / `OPTIMIZATION.md`）**：A 组（worker 先看后认领、混合连发不丢、认领锁重试、超时按窗口裁剪、发送失败分类、健康新鲜度）、B 组（每次心跳写健康、重连退避、有序队列与去重、看门狗、共享 HTTP 会话与重试、token 缓存加锁、巡检/重启新鲜度校验与重启锁）、C 组（凭据文件 600 原子写、扫码总超时与子进程清理、重绑失效 token 缓存、QR 图全路径删除、owner 冲突保护、依赖钉死上限）、D 组（Hook 默认路径改 `~/workspace/qq-muse-bridge`、worker 改 cron 每分钟扫一次、Hook 节流绕过、巡检首次失败即唤醒、systemd 单元模板参数化）。未推送，待主代理 review 后处理。
+- **优化轮（2026-12-09，见 `OPTIMIZATION_TODO.md` / `OPTIMIZATION.md`）**：A 组（worker 先看后认领、混合连发不丢、认领锁重试、超时按窗口裁剪、发送失败分类、健康新鲜度）、B 组（每次心跳写健康、重连退避、有序队列与去重、看门狗、共享 HTTP 会话与重试、token 缓存加锁、巡检/重启新鲜度校验与重启锁）、C 组（凭据文件 600 原子写、扫码总超时与子进程清理、重绑失效 token 缓存、QR 图全路径删除、owner 冲突保护、依赖钉死上限）、D 组（Hook 默认路径改 `~/workspace/qq-muse-bridge`、Hook 节流绕过、巡检首次失败即唤醒、systemd 单元模板参数化）。已直接推送到 main（`8063015f` 19 个文件 + `ffe046a5` 补推 `OPTIMIZATION.md`）。曾建的每分钟扫 worker 定时任务 `qq-worker-sweep` 同日已删，不设 cron 扫 worker，5 秒收件唤醒 Hook 就是主路。
+- **推送后修复（2026-12-10，`cab544b8`，直接推送到 main，基提交 `ffe046a5`）**：`qq_gateway.py` 断线重连 Resume 成功时刷新健康（bot 名从上一次 `health.json` 恢复，`RESUMED` 上 `touch_health(force=True)`，否则健康变旧、巡检误判掉线）；`qq_patrol.sh` 与 `qq_restart.sh` 启动网关时关掉 fd 9（`9>&-`），不占 restart lock。3 个文件已从 main 读回核对。
 
 ## 没改什么（截至本轮优化后）
 

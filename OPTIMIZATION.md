@@ -69,7 +69,7 @@ jack 定的是官方机器人扫码绑定，这一点没变。
 
 ## 优化轮：OPTIMIZATION_TODO.md A–D 组（2026-12-09，jack 选“全部都改”）
 
-按 A、B、C、D 顺序逐项实施，未推送 GitHub，待主代理 review。
+按 A、B、C、D 顺序逐项实施，已推送到 main（2026-12-09 直接推送，`8063015f` 19 个文件 + `ffe046a5` 补推 `OPTIMIZATION.md`，见 `PATCH_NOTES.md` 合并记录）。
 每组后都跑了：`python -m py_compile`（改动的 .py）、
 `node --check qr/qq_qr_bridge.mjs`、`bash -n hooks/*.sh`、
 `qq_worker.py --once --dry-run`、`qq_health.py`。
@@ -195,3 +195,16 @@ jack 定的是官方机器人扫码绑定，这一点没变。
 - `qq_worker.py` 的归属已定（见下方 D2）：不设 cron 扫 worker，
   收件唤醒 Hook（5 秒轮询）就是主路。快捷路径和 Muse 回复的归属
   已划清：worker 只回确定性消息，开放性问题一律留给 Muse。
+
+## 推送后修复（2026-12-10，`cab544b8`，直接推送到 main）
+
+推送后巡检 fail-wake 跟着一次网关终止，三处本地改动补推：
+
+- `qq_gateway.py`：`run_session()` 启动时从上一次 `health.json` 恢复
+  bot 名；`RESUMED` 事件上 `touch_health(force=True)`。resumed 会话
+  永远收不到 READY，没有这处修复，`health["bot"]` 为空、
+  `touch_health()` 直接 no-op，健康文件会变旧，巡检会误判网关已掉线。
+  该代码路径尚未在真实运行中观察到（当前会话是正常走到 READY 的）。
+- `qq_patrol.sh:197`、`qq_restart.sh:118`：启动网关改成
+  `setsid ... 9>&- &`，关掉 fd 9，不让网关子进程一直占着 restart lock。
+- 语法检查通过：`py_compile qq_gateway.py`、`bash -n qq_patrol.sh qq_restart.sh`。
