@@ -194,7 +194,7 @@ if [[ -f "$UNIT_DST" ]]; then
   systemctl restart "$SERVICE" || { echo "fail: restart"; exit 1; }
 else
   cd "$BRIDGE_DIR" || { echo "fail: cannot cd to $BRIDGE_DIR"; exit 1; }
-  setsid "$VENV_PY" -u qq_gateway.py > data/gateway.log 2>&1 < /dev/null &
+  setsid "$VENV_PY" -u qq_gateway.py > data/gateway.log 2>&1 < /dev/null 9>&- &
   echo "$!" > "$PID_FILE"
 fi
 

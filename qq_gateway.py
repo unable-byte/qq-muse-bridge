@@ -47,6 +47,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from qq_common import (  # noqa: E402
     DATA_DIR,
+    HEALTH_PATH,
     INBOX_PATH,
     INTENTS_GROUP_AND_C2C,
     MEDIA_DIR,
@@ -325,6 +326,15 @@ async def run_session(session_id: str, last_seq: int | None) -> tuple[str, int |
     hb_failed = asyncio.Event()
     health: dict = {"bot": "", "session_id": session_id, "last_seq": last_seq,
                     "last_dispatch_at": None}
+    # A resumed session never sees READY, so the bot name must survive
+    # across run_session calls; otherwise touch_health() no-ops (bot
+    # empty) and health.json goes stale while the WS is actually alive.
+    try:
+        _prev_bot = json.loads(HEALTH_PATH.read_text(encoding="utf-8")).get("bot", "")
+        if isinstance(_prev_bot, str) and _prev_bot:
+            health["bot"] = _prev_bot
+    except Exception:
+        pass
     last_health_write = 0.0
 
     def touch_health(force: bool = False) -> None:
@@ -425,6 +435,7 @@ async def run_session(session_id: str, last_seq: int | None) -> tuple[str, int |
                         queue.put_nowait((t, d))
                     elif t == "RESUMED":
                         log("RESUMED")
+                        touch_health(force=True)
                 elif op == 7:  # reconnect requested
                     log("server requested reconnect (op 7)")
                     break

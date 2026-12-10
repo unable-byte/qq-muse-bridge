@@ -115,7 +115,7 @@ else
 fi
 
 cd "$BRIDGE_DIR" || { echo "fail: cannot cd to $BRIDGE_DIR"; exit 1; }
-setsid "$VENV_PY" -u qq_gateway.py > data/gateway.log 2>&1 < /dev/null &
+setsid "$VENV_PY" -u qq_gateway.py > data/gateway.log 2>&1 < /dev/null 9>&- &
 echo "$!" > "$PID_FILE"
 echo "started new gateway PID $(cat "$PID_FILE")"
 
