@@ -8,6 +8,7 @@
 
 ## 本次更新（见 PATCH_NOTES.md）
 
+- **网关监督切到 systemd + 看门狗（2026-12-12）**：参考 chuzzhang/muse-qqbot，本机网关从 nohup 迁到 `qq-gateway.service`（`Restart=always`，进程崩了约 5 秒自动拉起），新增看门狗 Hook `hooks/qq-gateway-watchdog.sh`（60 秒纯代码轮询）：每轮从自身环境刷新 `data/proxy.env`（600，不打印值，systemd 不继承 shell 代理）、环境刷新清掉 `/etc` 单元时自动重装并 enable；已有网关进程在跑时只 enable 不启动，绝不双开。注意：VM 被杀/停机时 systemd、看门狗、Hook 一起停，QQ 仍会断，直到 VM 醒来后自愈——这不是常开方案。
 - **新增官方机器人扫码绑定**：`qq_qr_bind.py` + `qr/qq_qr_bridge.mjs`，用腾讯官方 `@tencent-connect/qqbot-connector@1.2.0` 的 `startQrConnect`。手机 QQ 扫码绑定已有机器人，不用手填 AppID/AppSecret，不走个人号扫码登录。凭据写本机 `.env`（600），扫码者预绑定为主人。二维码过期自动刷新，直到扫码成功或主动取消。
 - **新增快捷回复**：`qq_worker.py`，ping / 问候等确定性消息 2 秒内直回，开放性问题留给 Muse；超过 240 秒不再发（5 分钟被动窗口留余量）；形象请求只在 `data/avatar.json` 配好图片时发图。详见 `OPTIMIZATION.md`。
 - **Hook 注册提醒**：Hook 脚本只放在 `hooks/` 里不等于已注册，必须在 Muse 里实际注册并启用，否则消息只进收件箱、不会唤醒 Muse。脚本默认部署路径是 `~/workspace/qq-muse-bridge`，实际路径不同时必须用 `QQ_BRIDGE_DIR` 指过去。
@@ -52,6 +53,7 @@ QQ 私聊 / 群 @机器人
 | `qq_restart.sh` | 安全重启网关：只按 PID 文件杀进程，再启动并验证 ready |
 | `hooks/qq-inbox-watch.sh` | Muse Hook：有未处理的主人消息才唤醒 Muse |
 | `hooks/qq-gateway-patrol.sh` | Muse Hook：定时跑巡检，自愈成功静默、失败才唤醒报告 |
+| `hooks/qq-gateway-watchdog.sh` | Muse Hook：systemd 看门狗，刷新 `data/proxy.env`、单元被清时重装并 enable，防双开 |
 | `systemd/qq-gateway.service` | systemd 常驻服务模板（需按实际路径修改） |
 
 ## 前置条件
@@ -137,18 +139,20 @@ export BRIDGE_DIR=/opt/qq-muse-bridge   # 改成你的实际路径
    # 10 分钟内用你的 QQ 给机器人发第一条私聊，网关自动绑定该用户为唯一主人
    ```
 
-5. 安装 systemd 常驻服务（可选，见「巡检」说明）：
+5. 安装 systemd 常驻服务（本机 2026-12-12 已切此方式，见「巡检」说明）：
 
    ```bash
-   # 先把 systemd/qq-gateway.service 里的 @BRIDGE_DIR@ 替换成 $BRIDGE_DIR
-   sed -i "s|@BRIDGE_DIR@|$BRIDGE_DIR|g; s|@DEPLOY_USER@|$(whoami)|g" systemd/qq-gateway.service
-   cp systemd/qq-gateway.service /etc/systemd/system/
-   systemctl daemon-reload
-   systemctl enable --now qq-gateway.service
+   # 先备好代理文件（systemd 不继承 shell 代理；看门狗之后每轮自动刷新）
+   # 渲染模板到 /etc，不要改仓库里的模板文件本身
+   sed -e "s|@BRIDGE_DIR@|$BRIDGE_DIR|g" -e "s|@DEPLOY_USER@|$(whoami)|g" \
+     systemd/qq-gateway.service | sudo tee /etc/systemd/system/qq-gateway.service >/dev/null
+   sudo systemctl daemon-reload
+   # 从 nohup 迁移时：先停掉 nohup 网关、确认进程没了，再 enable --now
+   sudo systemctl enable --now qq-gateway.service
    systemctl status qq-gateway.service
    ```
 
-   如果用 nohup 方式运行网关，不要同时装 systemd 单元：两者会起两个网关进程，收件和回复都会重复。选一种常驻方式，并让巡检按该方式重启。
+   不要同时跑 nohup 网关和 systemd 服务：两者会起两个网关进程，收件和回复都会重复。选一种常驻方式，并让巡检/看门狗按该方式重启。
 
 6. 注册 Muse Hook（使用 Muse 时）：
 
@@ -156,6 +160,7 @@ export BRIDGE_DIR=/opt/qq-muse-bridge   # 改成你的实际路径
 
    - 把 `hooks/qq-inbox-watch.sh` 注册为收件唤醒 Hook（建议 5 秒轮询），干跑通过后再启用；
    - 把 `hooks/qq-gateway-patrol.sh` 注册为巡检 Hook（建议 60 秒轮询），干跑通过后再启用；
+   - 用 systemd 部署时，把 `hooks/qq-gateway-watchdog.sh` 注册为看门狗 Hook（60 秒轮询），干跑通过后再启用；
    - 两个 Hook 都通过环境变量 `QQ_BRIDGE_DIR` 定位部署目录（默认 `~/workspace/qq-muse-bridge`），请按实际路径设置，例如 `QQ_BRIDGE_DIR="$BRIDGE_DIR"`；
    - 注册后用干跑验证：收件箱有未处理消息时应 wake，没有时应 silent；巡检健康时应 silent。
 
@@ -165,7 +170,7 @@ export BRIDGE_DIR=/opt/qq-muse-bridge   # 改成你的实际路径
 
 ### 代理说明（可选）
 
-如部署主机必须经代理出网：把代理变量写入 `data/proxy.env`（每行 `KEY=value`，脚本按字面加载、不打印）。HTTP 请求遵循标准代理环境变量；WebSocket 如需代理请按 `qq_gateway.py` 头部注释设置。不要把会轮换的代理密码写进 systemd unit 或代码仓库。
+如部署主机必须经代理出网：把代理变量写入 `data/proxy.env`（每行 `KEY=value`，脚本按字面加载、不打印）。systemd 不继承 shell 代理，看门狗 Hook 每轮从自身环境刷新该文件（600，环境里没有代理变量时不覆盖已有文件），代理轮换后网关下次启动自动用新值。HTTP 请求遵循标准代理环境变量；WebSocket 如需代理请按 `qq_gateway.py` 头部注释设置。不要把会轮换的代理密码写进 systemd unit 或代码仓库。
 
 ## 平台限制（必须知道）
 
@@ -177,6 +182,12 @@ export BRIDGE_DIR=/opt/qq-muse-bridge   # 改成你的实际路径
 - 语音发送只收 silk 格式；需要转码时请如实告知用户，不要假装已发送。
 
 ## 实测状态
+
+### 本次验证（2026-12-12，systemd + 看门狗迁移）
+
+- 迁移顺序：备好 `data/proxy.env`（600）与渲染好的单元（暂不 enable）→ 停 nohup 网关并确认进程消失 → `systemctl enable --now qq-gateway.service`。服务 enabled/active，`Restart=always`，只有一个网关进程，`qq_health.py` ready 且新鲜，收件 18/18、积压 0。未发生回滚。
+- 看门狗 Hook `qq-gateway-watchdog`（60 秒）已注册，dry_run 为 silent（service active），随后启用；原有收件/巡检/审批提醒 Hook 不受影响。
+- 未验证：环境刷新清掉 `/etc` 单元后看门狗自动重装的完整链路（脚本已按此写，待下次刷新实测）；VM 被杀期间仍会断线，见「巡检」边界说明。
 
 ### 本次验证（2026-12-09）
 
@@ -225,7 +236,11 @@ export BRIDGE_DIR=/opt/qq-muse-bridge   # 改成你的实际路径
 ./qq_patrol.sh             # 掉线则按部署方式重启 -> 轮询约 30 秒验证 ready
 ```
 
-巡检先查网关进程（PID 文件，没有则用 pgrep），健康且进程在即为正常；掉线时，如果 systemd 单元已安装就重启服务，否则用 nohup 重新拉起。不要在 nohup 网关活着时装 systemd 单元，那会起第二个网关。
+巡检先查网关进程（PID 文件，没有则用 pgrep），健康且进程在即为正常；掉线时，如果 systemd 单元已安装就重启服务，否则用 nohup 重新拉起。不要在 nohup 网关活着时启动 systemd 服务，那会起第二个网关。
+
+看门狗（systemd 部署时，`hooks/qq-gateway-watchdog.sh`，60 秒纯代码轮询）：每轮先从自身环境刷新 `data/proxy.env`（600，不打印值）；单元文件缺失（环境刷新会清掉 `/etc`）或服务非 active 时，渲染模板重装单元、daemon-reload 并 enable；已有网关进程在跑时只 enable 不启动，绝不双开（巡检先用 nohup 拉起时，enabled 的单元会在下次重启时接管）；健康时静默，自愈失败才唤醒报告（首次失败即唤醒，重复 10 分钟节流）。进程崩溃由 systemd `Restart=always` 约 5 秒拉起，不必等巡检轮询。
+
+注意边界：systemd + 看门狗只保证主机醒着时自愈更快。VM 被杀/停机期间网关、看门狗、Hook 一起停，QQ 仍会断、断线期间消息不补发；VM 醒来后看门狗/巡检约 10 秒内恢复。真要不断线得把网关前端放到常开机器上。
 
 在 Muse 中建议用 `hooks/qq-gateway-patrol.sh` 定时运行巡检：健康或自愈成功保持静默，只有自动恢复失败才唤醒 Muse 报告（首次失败即唤醒，重复唤醒 10 分钟节流防重复）。不使用 Muse 时，也可用 systemd timer / cron 定时运行 `qq_patrol.sh`，并对非零退出做告警。
 

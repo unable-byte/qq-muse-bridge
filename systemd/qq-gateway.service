@@ -7,12 +7,18 @@
 # Then install to /etc/systemd/system/qq-gateway.service and run:
 #   systemctl daemon-reload && systemctl enable --now qq-gateway.service
 #
-# SUPERVISION DECISION (D5): this host (the reference deployment)
-# stays on nohup/exec + qq_patrol.sh — the unit must NOT be installed
-# here. Installing it alongside the nohup gateway would start a
-# second gateway: duplicated inbox lines and duplicated replies.
-# Use this unit only on a host that has no nohup gateway running,
-# and never run both supervision methods at the same time.
+# SUPERVISION DECISION (updated 2026-12-12): the reference deployment
+# now runs this unit + the qq-gateway-watchdog hook (60s): the watchdog
+# refreshes data/proxy.env, reinstalls this unit if an environment
+# refresh wipes /etc, and enables it — but never starts a second
+# gateway while one is already running. Never run the nohup gateway
+# and this service at the same time: two gateways duplicate inbox
+# lines and replies. Migrate by stopping the nohup gateway first,
+# then `systemctl enable --now qq-gateway.service`.
+# Note: systemd only supervises while the host/VM is up. If the VM is
+# killed or replaced, the gateway is down until the VM wakes and the
+# watchdog/patrol hooks run again; this unit does not make QQ
+# always-on by itself.
 [Unit]
 Description=QQ official bot gateway for Muse
 After=network-online.target
@@ -31,7 +37,7 @@ EnvironmentFile=@BRIDGE_DIR@/.env
 # Proxy (optional): if your host must egress via a proxy, put the proxy
 # variables in data/proxy.env (see README); the daemon loads that file
 # itself. Never persist rotating proxy passwords in this unit file.
-ExecStart=@BRIDGE_DIR@/.venv/bin/python @BRIDGE_DIR@/qq_gateway.py
+ExecStart=@BRIDGE_DIR@/.venv/bin/python -u @BRIDGE_DIR@/qq_gateway.py
 Restart=always
 RestartSec=5
 TimeoutStopSec=15

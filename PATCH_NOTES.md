@@ -36,6 +36,7 @@
 - **PR #2（2026-12-09 合并，`c9db2e9d72edb127487346ca6c32323d820b35a4`）**：README 更新——扫码绑定写成推荐方式，补了 `qq_worker.py` 和“Hook 必须实际注册”的提醒，补了 2026-12-09 实测状态。
 - **优化轮（2026-12-09，见 `OPTIMIZATION_TODO.md` / `OPTIMIZATION.md`）**：A 组（worker 先看后认领、混合连发不丢、认领锁重试、超时按窗口裁剪、发送失败分类、健康新鲜度）、B 组（每次心跳写健康、重连退避、有序队列与去重、看门狗、共享 HTTP 会话与重试、token 缓存加锁、巡检/重启新鲜度校验与重启锁）、C 组（凭据文件 600 原子写、扫码总超时与子进程清理、重绑失效 token 缓存、QR 图全路径删除、owner 冲突保护、依赖钉死上限）、D 组（Hook 默认路径改 `~/workspace/qq-muse-bridge`、Hook 节流绕过、巡检首次失败即唤醒、systemd 单元模板参数化）。已直接推送到 main（`8063015f` 19 个文件 + `ffe046a5` 补推 `OPTIMIZATION.md`）。曾建的每分钟扫 worker 定时任务 `qq-worker-sweep` 同日已删，不设 cron 扫 worker，5 秒收件唤醒 Hook 就是主路。
 - **推送后修复（2026-12-10，`cab544b8`，直接推送到 main，基提交 `ffe046a5`）**：`qq_gateway.py` 断线重连 Resume 成功时刷新健康（bot 名从上一次 `health.json` 恢复，`RESUMED` 上 `touch_health(force=True)`，否则健康变旧、巡检误判掉线）；`qq_patrol.sh` 与 `qq_restart.sh` 启动网关时关掉 fd 9（`9>&-`），不占 restart lock。3 个文件已从 main 读回核对。
+- **systemd + 看门狗迁移（2026-12-12，直接推送到 main，基提交 `7230e1f0`）**：参考 chuzzhang/muse-qqbot，本机网关从 nohup 迁到 `qq-gateway.service`（`Restart=always`/`RestartSec=5`/`WantedBy=default.target`，`ExecStart` 加 `-u`）；新增看门狗 Hook `hooks/qq-gateway-watchdog.sh`（60 秒纯代码轮询，每轮刷新 `data/proxy.env` 600 不打印值，单元被环境刷新清掉时自动重装并 enable，已有网关进程时只 enable 不启动防双开，与巡检共用 restart.lock，失败 wake 10 分钟节流）；systemd 模板注释、README、OPTIMIZATION.md 同步更新，写明 VM 被杀仍会断、不是常开方案。迁移实测：停 nohup 确认进程消失后 `enable --now`，服务 enabled/active、单进程、health ready、收件 18/18 积压 0，未回滚；看门狗 Hook 注册后 dry_run silent 并启用。
 
 ## 没改什么（截至本轮优化后）
 

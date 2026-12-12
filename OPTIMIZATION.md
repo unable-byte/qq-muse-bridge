@@ -148,7 +148,8 @@ jack 定的是官方机器人扫码绑定，这一点没变。
   自上次唤醒后 `processed` 未推进（上次唤醒没产生回复）。
 - D4：巡检 Hook 头部重写——按本机已装的监督方式重启并验证 ready，
   不再声称会重装单元。
-- D5：监督决定写明——本机保持 nohup/exec + 巡检，不装 systemd 单元；
+- D5：监督决定写明——本机保持 nohup/exec + 巡检，不装 systemd 单元
+  （2026-12-12 已改：切 systemd + 看门狗，见下方迁移记录）；
   单元模板参数化（`@BRIDGE_DIR@` / `@DEPLOY_USER@`），补 `User=`、
   `PIDFile=data/gateway.pid`、`StartLimitBurst=3` /
   `StartLimitIntervalSec=60`。
@@ -157,6 +158,30 @@ jack 定的是官方机器人扫码绑定，这一点没变。
 - D7：`PATCH_NOTES.md` 过期后半部分已替换为合并记录（PR #1、PR #2、
   合并提交与日期），“没改什么”列表已按现状刷新。
 - D8：巡检首次失败即唤醒，重复唤醒节流从 30 分钟改为 10 分钟。
+
+### systemd + 看门狗迁移（2026-12-12）
+
+- 背景：主机/VM 空闲被杀导致 QQ 反复断线，巡检只能在 VM 醒来后
+  约 10 秒拉起。参考 chuzzhang/muse-qqbot（systemd 服务 + 60 秒
+  看门狗、单元被环境刷新清掉时自动重装），jack 批准把本机网关
+  从 nohup 迁到 systemd + 看门狗。明确边界：VM 被杀期间仍会断，
+  此迁移只让醒着时自愈更快（进程崩溃约 5 秒拉起），不是常开方案。
+- 新增 `hooks/qq-gateway-watchdog.sh`（纯代码，60 秒轮询）：每轮从
+  自身环境刷新 `data/proxy.env`（原子写、600、不打印值；环境无
+  代理变量时不覆盖已有文件）；单元缺失或服务非 active 时渲染
+  模板重装、daemon-reload、enable；防双开——已有网关进程（PID
+  文件 + cmdline 核对，pgrep 兜底）时只 enable 不启动，无进程才
+  `enable --now` 并验证 active + health ready + 单进程；与巡检
+  共用 `data/restart.lock` 防并发自愈；健康 silent，自愈失败才
+  wake，重复 wake 10 分钟节流；dry-run 不改状态。
+- systemd 模板注释更新为本机已切 systemd + 看门狗、禁止双开、
+  VM 被杀仍会断；`ExecStart` 加 `-u` 让 journal 日志不缓冲。
+- 迁移实测：备好 proxy.env 与渲染单元（暂不 enable）→ 临时停
+  巡检 Hook 防竞态 → 停 nohup 并确认进程消失 → `enable --now`。
+  服务 enabled/active、单进程、health ready 新鲜、收件 18/18
+  积压 0，未回滚。看门狗 Hook 已注册，dry_run silent 后启用；
+  原有三个 Hook 不受影响。未验证：`/etc` 单元被清后的自动重装
+  全链路，待下次环境刷新实测。
 
 ### 跳过 / 偏差
 
