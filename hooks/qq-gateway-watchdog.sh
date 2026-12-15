@@ -12,6 +12,14 @@
 #      this Hook's environment carried a rotated, 407-dead proxy and
 #      blindly overwriting proxy.env with it broke QQ sending, so an
 #      unvalidated candidate never replaces the existing file.
+#      Live recheck 2026-12-14 proved even that is not enough: the
+#      Hook environment's proxy credentials pass the tunnel check
+#      inside the Hook context but are dead from the agent/systemd
+#      context (same proxy host/port, different credentials), so a
+#      refreshed file still poisoned proxy.env. Refresh is therefore
+#      OFF by default; set QQ_WATCHDOG_REFRESH_PROXY=1 only on a host
+#      where Hook-context credentials are known to work for systemd.
+#      proxy.env is maintained from the agent environment instead.
 #   2. If the systemd unit file is missing (environment refresh wipes
 #      /etc) or the service is not active, render the unit template,
 #      install it, daemon-reload, and enable it.
@@ -78,6 +86,9 @@ proxy_candidate_works() {
 }
 
 refresh_proxy_env() {
+  # Default off (see header): Hook-context proxy credentials are not
+  # valid for the systemd service, so writing them poisons proxy.env.
+  [[ "${QQ_WATCHDOG_REFRESH_PROXY:-0}" == "1" ]] || return 0
   local vars=(http_proxy https_proxy all_proxy no_proxy
               HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY)
   local found=0 v cand=""

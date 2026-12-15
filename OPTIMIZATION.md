@@ -259,5 +259,13 @@ jack 定的是官方机器人扫码绑定，这一点没变。
   `data/proxy.env`（systemd 路径无环境代理，不受影响）。
 - 验证：`bash -n` 三个脚本、`py_compile qq_common.py` 通过；
   环境优先/文件填缺失用哨兵值实测均符合预期（只报布尔，不打印
-  真实值）。部署后重新启用看门狗，dry_run silent，并等至少一轮
-  live 轮询后复查 `proxy.env` 隧道仍通。
+  真实值）。
+- live 复查（同日）：重新启用看门狗后 dry_run silent，一轮 live
+  轮询刷新了 `proxy.env`（候选在 Hook 上下文内验证通过），但从
+  agent 上下文测文件代理隧道仍不通（连接失败），agent 环境代理
+  则通；两者同代理主机/端口、凭据不同。结论：Hook 环境代理凭据
+  只在 Hook 上下文有效，验证在 Hook 内做救不了——看门狗刷新改
+  默认关闭（`QQ_WATCHDOG_REFRESH_PROXY=1` 才开，验证逻辑保留），
+  `proxy.env` 由 agent 环境维护并已恢复为有效代理（隧道复查通，
+  600）；看门狗保持禁用待确认后再启用（启用后只做单元自愈，
+  不再碰 proxy.env）。网关全程 ready、单进程、未重启。
