@@ -32,11 +32,19 @@ DATA_DIR = Path(os.environ.get("QQ_BRIDGE_DATA_DIR", str(BASE_DIR / "data")))
 
 
 def _load_proxy_file() -> None:
-    """Load proxy vars literally (no shell expansion).
+    """Fill missing proxy vars from proxy.env literally (no shell).
 
     Shell `source .env` mangles proxy passwords containing `$` etc. and
     systemd does not inherit the shell proxy env, so the daemon reads
-    proxy.env itself. Values are never printed.
+    proxy.env itself. Existing environment values win (setdefault
+    semantics, same as _load_env_file): on 2026-12-14 the watchdog
+    refreshed proxy.env from a Hook environment whose proxy had rotated
+    and returned 407, and because the file used to overwrite the
+    environment, even processes with a fresh working proxy in their
+    environment were dragged down by the stale file. Now a fresh
+    environment proxy wins, and the file only serves processes with no
+    proxy in their environment (e.g. the systemd service). Values are
+    never printed.
     """
     path = Path(os.environ.get("QQ_PROXY_FILE", str(DATA_DIR / "proxy.env")))
     try:
@@ -49,7 +57,7 @@ def _load_proxy_file() -> None:
             v = v.strip()
             if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
                 v = v[1:-1]
-            if k.lower().endswith("proxy"):
+            if k.lower().endswith("proxy") and not os.environ.get(k):
                 os.environ[k] = v
     except Exception:
         pass

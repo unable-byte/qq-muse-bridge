@@ -5,7 +5,13 @@
 #      (mode 600, values never printed). systemd does not inherit the
 #      shell proxy, and the proxy may rotate; qq_common.py loads
 #      data/proxy.env itself at gateway start. If no proxy vars are in
-#      the environment, the existing file is left untouched.
+#      the environment, the existing file is left untouched. A changed
+#      candidate is validated first (bounded request through it to
+#      https://bots.qq.com/; any origin HTTP status means the tunnel
+#      works, 407/connect failure means it does not): on 2026-12-14
+#      this Hook's environment carried a rotated, 407-dead proxy and
+#      blindly overwriting proxy.env with it broke QQ sending, so an
+#      unvalidated candidate never replaces the existing file.
 #   2. If the systemd unit file is missing (environment refresh wipes
 #      /etc) or the service is not active, render the unit template,
 #      install it, daemon-reload, and enable it.
@@ -55,15 +61,39 @@ fail_wake() {
 }
 
 # --- 1. Refresh data/proxy.env from our own environment (600). ---
+# True when the proxy in $1 can tunnel to bots.qq.com. The candidate is
+# passed to curl via environment variables only (never printed, never
+# shell-sourced, so `$` etc. in passwords are safe). Any origin HTTP
+# status counts as a working tunnel; 407 (proxy auth rejected) or a
+# connect failure (000) counts as dead.
+proxy_candidate_works() {
+  local cand="$1" code
+  [[ -n "$cand" ]] || return 1
+  code="$(env -u all_proxy -u ALL_PROXY -u no_proxy -u NO_PROXY \
+    http_proxy="$cand" https_proxy="$cand" \
+    HTTP_PROXY="$cand" HTTPS_PROXY="$cand" \
+    curl -s -o /dev/null -w '%{http_code}' --max-time 8 \
+      https://bots.qq.com/ 2>/dev/null)" || code="000"
+  [[ -n "$code" && "$code" != "000" && "$code" != "407" ]]
+}
+
 refresh_proxy_env() {
   local vars=(http_proxy https_proxy all_proxy no_proxy
               HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY)
-  local found=0 v
+  local found=0 v cand=""
   for v in "${vars[@]}"; do
     [[ -n "${!v:-}" ]] && found=1
   done
   # No proxy in env: keep whatever file exists, do not truncate it.
   [[ "$found" == "1" ]] || return 0
+  # Tunnel candidate to validate (no_proxy alone is not a proxy).
+  for v in https_proxy HTTPS_PROXY http_proxy HTTP_PROXY all_proxy ALL_PROXY; do
+    if [[ -n "${!v:-}" ]]; then
+      cand="${!v}"
+      break
+    fi
+  done
+  [[ -n "$cand" ]] || return 0
   mkdir -p "${BRIDGE_DIR}/data" || return 1
   local tmp="${PROXY_FILE}.tmp.$$"
   ( umask 077; : > "$tmp" ) || return 1
@@ -73,6 +103,19 @@ refresh_proxy_env() {
     fi
   done
   chmod 600 "$tmp" || { rm -f "$tmp"; return 1; }
+  # Unchanged: nothing to write, no need to re-validate every minute.
+  if [[ -f "$PROXY_FILE" ]] && cmp -s "$tmp" "$PROXY_FILE"; then
+    rm -f "$tmp"
+    return 0
+  fi
+  # Changed candidate must prove it works before replacing the file;
+  # a dead (407) candidate leaves the existing file untouched.
+  if ! proxy_candidate_works "$cand"; then
+    rm -f "$tmp"
+    log "watchdog proxy candidate rejected" \
+      '{"reason":"candidate proxy failed tunnel check, keeping existing proxy.env"}'
+    return 0
+  fi
   mv -f "$tmp" "$PROXY_FILE" || { rm -f "$tmp"; return 1; }
   chmod 600 "$PROXY_FILE" 2>/dev/null || true
   return 0

@@ -31,6 +31,36 @@ pid_is_gateway() {
   return 0
 }
 
+# The new gateway inherits this script's proxy environment, and
+# qq_common.py lets environment values win over data/proxy.env. If the
+# inherited proxy has rotated dead (407, as on 2026-12-14), starting
+# the gateway with it would strand it even when proxy.env is valid.
+# Validate the inherited candidate with a bounded tunnel check to
+# bots.qq.com (any origin HTTP status = tunnel works); if it fails,
+# unset the proxy vars so qq_common.py falls back to proxy.env.
+# Values are passed via environment only, never printed or sourced.
+sanitize_env_proxy() {
+  local v cand="" code
+  for v in https_proxy HTTPS_PROXY http_proxy HTTP_PROXY all_proxy ALL_PROXY; do
+    if [[ -n "${!v:-}" ]]; then
+      cand="${!v}"
+      break
+    fi
+  done
+  [[ -n "$cand" ]] || return 0
+  code="$(env -u all_proxy -u ALL_PROXY -u no_proxy -u NO_PROXY \
+    http_proxy="$cand" https_proxy="$cand" \
+    HTTP_PROXY="$cand" HTTPS_PROXY="$cand" \
+    curl -s -o /dev/null -w '%{http_code}' --max-time 8 \
+      https://bots.qq.com/ 2>/dev/null)" || code="000"
+  if [[ -z "$code" || "$code" == "000" || "$code" == "407" ]]; then
+    echo "note: inherited proxy failed tunnel check; gateway will use data/proxy.env"
+    unset http_proxy https_proxy all_proxy no_proxy \
+          HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY
+  fi
+  return 0
+}
+
 health_state() {
   python3 -c "import json; print(json.load(open('$HEALTH_JSON')).get('state','unknown'))" 2>/dev/null || echo unknown
 }
@@ -115,6 +145,7 @@ else
 fi
 
 cd "$BRIDGE_DIR" || { echo "fail: cannot cd to $BRIDGE_DIR"; exit 1; }
+sanitize_env_proxy
 setsid "$VENV_PY" -u qq_gateway.py > data/gateway.log 2>&1 < /dev/null 9>&- &
 echo "$!" > "$PID_FILE"
 echo "started new gateway PID $(cat "$PID_FILE")"

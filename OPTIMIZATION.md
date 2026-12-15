@@ -233,3 +233,31 @@ jack 定的是官方机器人扫码绑定，这一点没变。
 - `qq_patrol.sh:197`、`qq_restart.sh:118`：启动网关改成
   `setsid ... 9>&- &`，关掉 fd 9，不让网关子进程一直占着 restart lock。
 - 语法检查通过：`py_compile qq_gateway.py`、`bash -n qq_patrol.sh qq_restart.sh`。
+
+## 代理失效（407）修复（2026-12-14）
+
+- 事件：QQ 发送连败 3 次，原因是 `data/proxy.env` 里的代理返回
+  407 Proxy Authentication Required；发送进程改用自身环境代理后
+  成功。核实：文件里的代理隧道已失效、agent 环境代理有效，两者
+  不同——看门狗 Hook 每 60 秒从自身环境刷新 `proxy.env`，说明
+  Hook 环境的代理与 agent 环境不一致且已轮换失效。看门狗被临时
+  禁用，`proxy.env` 用当前有效环境代理刷新（600）。网关全程
+  ready、单进程，未重启。
+- 根因两层：① 看门狗盲目覆盖——候选代理不验证可用性就写文件；
+  ② `qq_common.py._load_proxy_file()` 用文件值覆盖进程环境变量，
+  环境里有新鲜有效代理的进程也被失效文件拖死（systemd 服务没有
+  环境代理、依赖文件，这条路本身没错）。
+- 修复：① `qq_common.py` 改为环境变量优先、`proxy.env` 只填缺失
+  （与 `_load_env_file` 一致，空值也算缺失）；② 看门狗刷新前验证
+  候选代理：候选与现有文件相同则跳过（不每分钟重复验证），不同
+  时用候选代理对 `https://bots.qq.com/` 做 8 秒有界请求，源站
+  任意 HTTP 状态码算隧道通，407/连接失败（000）算失效、保留现
+  有文件并记日志（不唤醒）；候选只经环境变量传给 curl，不打印、
+  不 source，密码含 `$` 等字符安全；dry-run 不改状态语义不变。
+  ③ `qq_patrol.sh` / `qq_restart.sh` 用 nohup 拉起网关前同样验证
+  继承的代理，失效则清掉代理环境变量，让 `qq_common.py` 回退
+  `data/proxy.env`（systemd 路径无环境代理，不受影响）。
+- 验证：`bash -n` 三个脚本、`py_compile qq_common.py` 通过；
+  环境优先/文件填缺失用哨兵值实测均符合预期（只报布尔，不打印
+  真实值）。部署后重新启用看门狗，dry_run silent，并等至少一轮
+  live 轮询后复查 `proxy.env` 隧道仍通。
