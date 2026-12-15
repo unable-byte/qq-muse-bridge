@@ -17,6 +17,8 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import re
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -29,6 +31,87 @@ INTENTS_GROUP_AND_C2C = 1 << 25  # GROUP_AND_C2C_EVENT: C2C_MESSAGE_CREATE + GRO
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = Path(os.environ.get("QQ_BRIDGE_DATA_DIR", str(BASE_DIR / "data")))
+
+# Proxy vars present in the process environment BEFORE _load_proxy_file()
+# fills gaps from data/proxy.env. This distinguishes "agent context with
+# a fresh working proxy" from "systemd service with no environment proxy
+# that only inherited the file's values": only the former may refresh
+# the file (see _refresh_proxy_file_from_env), the latter must never
+# clear or overwrite it.
+_PROXY_ENV_AT_IMPORT = {
+    k: v for k, v in os.environ.items()
+    if k.lower().endswith("proxy") and v
+}
+_PROXY_FILE_REFRESHED = False
+
+
+def _proxy_file_path() -> Path:
+    return Path(os.environ.get("QQ_PROXY_FILE", str(DATA_DIR / "proxy.env")))
+
+
+def _refresh_proxy_file_from_env() -> None:
+    """Persist the proven-working environment proxy to data/proxy.env.
+
+    Since 2026-12-14 the watchdog no longer refreshes proxy.env (Hook
+    environment proxy credentials are only valid inside the Hook
+    context), so the file is maintained from the agent environment.
+    But nothing wrote it automatically: after a proxy rotation the
+    systemd gateway (no environment proxy, reads the file) could
+    restart onto stale values. So: when a process that started with
+    an environment proxy gets a normal QQ API response, that proxy
+    combination is proven working and is written back atomically
+    (mode 600, values never printed), at most once per process, and
+    skipped when the file already has identical content. A process
+    with no environment proxy at import (systemd) never writes, so
+    it cannot clear or overwrite the file with file-sourced values.
+    All failures are swallowed: refreshing must never break sending.
+    """
+    global _PROXY_FILE_REFRESHED
+    if _PROXY_FILE_REFRESHED:
+        return
+    # Require an actual egress proxy in the original environment, not
+    # just NO_PROXY: only then did the successful request prove it.
+    if not any(k.lower() in ("http_proxy", "https_proxy", "all_proxy")
+               for k in _PROXY_ENV_AT_IMPORT):
+        return
+    try:
+        # Write the effective combination that just worked: environment
+        # values win, file-filled gaps included (they were part of the
+        # proven combination). Skip anything that would corrupt the
+        # KEY=value file format.
+        effective = {
+            k: v for k, v in os.environ.items()
+            if k.lower().endswith("proxy") and v
+            and "\n" not in v and "\r" not in v
+            and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k)
+        }
+        if not effective:
+            return
+        content = "".join(f"{k}={effective[k]}\n" for k in sorted(effective))
+        path = _proxy_file_path()
+        try:
+            if path.read_text(encoding="utf-8") == content:
+                _PROXY_FILE_REFRESHED = True
+                return
+        except Exception:
+            pass
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=path.parent,
+                                   prefix=".proxy.env.", suffix=".tmp")
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(content)
+            os.replace(tmp, path)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except Exception:
+                pass
+            raise
+        _PROXY_FILE_REFRESHED = True
+    except Exception:
+        pass
 
 
 def _load_proxy_file() -> None:
@@ -46,7 +129,7 @@ def _load_proxy_file() -> None:
     proxy in their environment (e.g. the systemd service). Values are
     never printed.
     """
-    path = Path(os.environ.get("QQ_PROXY_FILE", str(DATA_DIR / "proxy.env")))
+    path = _proxy_file_path()
     try:
         for line in path.read_text(encoding="utf-8").splitlines():
             line = line.strip()
@@ -182,6 +265,12 @@ def _http_json(method: str, url: str, body: dict | None = None, headers: dict | 
         data = {"raw": raw[:500]}
     if resp.status_code >= 400 and isinstance(data, dict) and "status_code" not in data:
         data["status_code"] = resp.status_code
+    if resp.status_code < 400:
+        # Normal response: the egress proxy combination in effect is
+        # proven working, persist it for the systemd gateway. Even a
+        # QQ-level error body proves the tunnel; a 407 never gets here.
+        # Once per process, failures swallowed inside.
+        _refresh_proxy_file_from_env()
     return data if isinstance(data, dict) else {"data": data}
 
 

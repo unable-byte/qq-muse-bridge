@@ -8,7 +8,7 @@
 
 ## 本次更新（见 PATCH_NOTES.md）
 
-- **代理失效（407）修复（2026-12-14）**：看门狗 Hook 自身环境的代理轮换失效（407 Proxy Authentication Required）后，每轮盲目覆盖 `data/proxy.env`，且 `qq_common.py` 用文件值覆盖进程环境，导致环境里有新鲜有效代理的发送进程也被失效文件拖死、QQ 发送连败 3 次。修复三处：`qq_common.py` 改为环境变量优先、`proxy.env` 只填缺失（systemd 无环境代理时仍用文件）；看门狗刷新前先验证候选代理隧道可用（有界请求 `https://bots.qq.com/`，源站任意 HTTP 状态码算通，407/连接失败算失效），验证不过不覆盖现有文件；但同日 live 复查证明 Hook 环境的代理凭据只在 Hook 上下文有效、写进文件后对 agent/systemd 仍是死的，所以看门狗刷新已改默认关闭（`QQ_WATCHDOG_REFRESH_PROXY=1` 才开），`proxy.env` 改由 agent 环境维护，看门狗只做单元自愈；`qq_patrol.sh` / `qq_restart.sh` 用 nohup 拉起网关前同样验证继承的代理，失效则清掉代理环境变量、回退 `data/proxy.env`。
+- **代理失效（407）修复（2026-12-14）**：看门狗 Hook 自身环境的代理轮换失效（407 Proxy Authentication Required）后，每轮盲目覆盖 `data/proxy.env`，且 `qq_common.py` 用文件值覆盖进程环境，导致环境里有新鲜有效代理的发送进程也被失效文件拖死、QQ 发送连败 3 次。修复三处：`qq_common.py` 改为环境变量优先、`proxy.env` 只填缺失（systemd 无环境代理时仍用文件）；看门狗刷新前先验证候选代理隧道可用（有界请求 `https://bots.qq.com/`，源站任意 HTTP 状态码算通，407/连接失败算失效），验证不过不覆盖现有文件；但同日 live 复查证明 Hook 环境的代理凭据只在 Hook 上下文有效、写进文件后对 agent/systemd 仍是死的，所以看门狗刷新已改默认关闭（`QQ_WATCHDOG_REFRESH_PROXY=1` 才开），`proxy.env` 改由 agent 环境维护，看门狗只做单元自愈；维护方式已自动化：带环境代理的进程（agent 上下文的发送/回复）在一次 QQ API 请求拿到正常响应后，把已证明可用的环境代理原子写回 `data/proxy.env`（600、内容相同不写、每进程至多一次、失败不影响发送），systemd 网关无环境代理、永不写该文件，代理轮换后重启不会再用到旧值；`qq_patrol.sh` / `qq_restart.sh` 用 nohup 拉起网关前同样验证继承的代理，失效则清掉代理环境变量、回退 `data/proxy.env`。
 - **网关监督切到 systemd + 看门狗（2026-12-12）**：参考 chuzzhang/muse-qqbot，本机网关从 nohup 迁到 `qq-gateway.service`（`Restart=always`，进程崩了约 5 秒自动拉起），新增看门狗 Hook `hooks/qq-gateway-watchdog.sh`（60 秒纯代码轮询）：每轮从自身环境刷新 `data/proxy.env`（600，不打印值，systemd 不继承 shell 代理）、环境刷新清掉 `/etc` 单元时自动重装并 enable；已有网关进程在跑时只 enable 不启动，绝不双开。注意：VM 被杀/停机时 systemd、看门狗、Hook 一起停，QQ 仍会断，直到 VM 醒来后自愈——这不是常开方案。
 - **新增官方机器人扫码绑定**：`qq_qr_bind.py` + `qr/qq_qr_bridge.mjs`，用腾讯官方 `@tencent-connect/qqbot-connector@1.2.0` 的 `startQrConnect`。手机 QQ 扫码绑定已有机器人，不用手填 AppID/AppSecret，不走个人号扫码登录。凭据写本机 `.env`（600），扫码者预绑定为主人。二维码过期自动刷新，直到扫码成功或主动取消。
 - **新增快捷回复**：`qq_worker.py`，ping / 问候等确定性消息 2 秒内直回，开放性问题留给 Muse；超过 240 秒不再发（5 分钟被动窗口留余量）；形象请求只在 `data/avatar.json` 配好图片时发图。详见 `OPTIMIZATION.md`。
@@ -54,7 +54,7 @@ QQ 私聊 / 群 @机器人
 | `qq_restart.sh` | 安全重启网关：只按 PID 文件杀进程，再启动并验证 ready |
 | `hooks/qq-inbox-watch.sh` | Muse Hook：有未处理的主人消息才唤醒 Muse |
 | `hooks/qq-gateway-patrol.sh` | Muse Hook：定时跑巡检，自愈成功静默、失败才唤醒报告 |
-| `hooks/qq-gateway-watchdog.sh` | Muse Hook：systemd 看门狗，刷新 `data/proxy.env`、单元被清时重装并 enable，防双开 |
+| `hooks/qq-gateway-watchdog.sh` | Muse Hook：systemd 看门狗，单元被清时重装并 enable，防双开（默认不刷新 `data/proxy.env`） |
 | `systemd/qq-gateway.service` | systemd 常驻服务模板（需按实际路径修改） |
 
 ## 前置条件
@@ -143,7 +143,7 @@ export BRIDGE_DIR=/opt/qq-muse-bridge   # 改成你的实际路径
 5. 安装 systemd 常驻服务（本机 2026-12-12 已切此方式，见「巡检」说明）：
 
    ```bash
-   # 先备好代理文件（systemd 不继承 shell 代理；看门狗之后每轮自动刷新）
+   # 先备好代理文件（systemd 不继承 shell 代理；之后由带环境代理的进程在请求成功后自动刷新，见代理说明）
    # 渲染模板到 /etc，不要改仓库里的模板文件本身
    sed -e "s|@BRIDGE_DIR@|$BRIDGE_DIR|g" -e "s|@DEPLOY_USER@|$(whoami)|g" \
      systemd/qq-gateway.service | sudo tee /etc/systemd/system/qq-gateway.service >/dev/null
@@ -171,7 +171,7 @@ export BRIDGE_DIR=/opt/qq-muse-bridge   # 改成你的实际路径
 
 ### 代理说明（可选）
 
-如部署主机必须经代理出网：把代理变量写入 `data/proxy.env`（每行 `KEY=value`，脚本按字面加载、不打印）。加载优先级是进程环境变量优先、`proxy.env` 只填缺失：带新鲜代理的进程不受文件里旧值影响，systemd 服务没有环境代理、靠文件。systemd 不继承 shell 代理，看门狗 Hook 默认不刷新该文件（其实测 Hook 环境代理凭据对 systemd 无效，刷新会污染文件；`QQ_WATCHDOG_REFRESH_PROXY=1` 时才刷新，且候选变化先验证隧道可用、407/连接失败不覆盖），`proxy.env` 由 agent 环境维护（600）。巡检/重启脚本用 nohup 拉起网关前也会验证继承的代理，失效时清掉环境变量回退文件。HTTP 请求遵循标准代理环境变量；WebSocket 如需代理请按 `qq_gateway.py` 头部注释设置。不要把会轮换的代理密码写进 systemd unit 或代码仓库。
+如部署主机必须经代理出网：把代理变量写入 `data/proxy.env`（每行 `KEY=value`，脚本按字面加载、不打印）。加载优先级是进程环境变量优先、`proxy.env` 只填缺失：带新鲜代理的进程不受文件里旧值影响，systemd 服务没有环境代理、靠文件。systemd 不继承 shell 代理，看门狗 Hook 默认不刷新该文件（其实测 Hook 环境代理凭据对 systemd 无效，刷新会污染文件；`QQ_WATCHDOG_REFRESH_PROXY=1` 时才刷新，且候选变化先验证隧道可用、407/连接失败不覆盖），`proxy.env` 由 agent 环境维护（600）：`qq_common.py` 在 import 时记下进程原有环境代理，带环境代理的进程在一次 QQ API 请求拿到正常响应（HTTP <400，407 不算）后，把已证明可用的代理组合原子写回该文件，内容相同不写、每进程至多一次、刷新失败不影响发送本身；无环境代理的进程（systemd 网关，代理只来自文件填缺失）永不写该文件，不会把它清空或覆盖。巡检/重启脚本用 nohup 拉起网关前也会验证继承的代理，失效时清掉环境变量回退文件。HTTP 请求遵循标准代理环境变量；WebSocket 如需代理请按 `qq_gateway.py` 头部注释设置。不要把会轮换的代理密码写进 systemd unit 或代码仓库。
 
 ## 平台限制（必须知道）
 
