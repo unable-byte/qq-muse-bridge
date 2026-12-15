@@ -15,13 +15,20 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from qq_common import DATA_DIR, HEALTH_PATH, INBOX_PATH, OWNER_PATH, PROCESSED_PATH  # noqa: E402
+from qq_common import (  # noqa: E402
+    DATA_DIR,
+    HEALTH_PATH,
+    INBOX_PATH,
+    OWNER_PATH,
+    PROCESSED_PATH,
+    config_number,
+)
 
 # Health older than this is stale even if it says "ready" (B1 writes
 # health on every heartbeat, so a live gateway refreshes it often).
-GATEWAY_STALE_SECS = 60
+GATEWAY_STALE_SECS = config_number("gateway_stale_secs")
 # Backlog older than this is about to leave the passive window.
-BACKLOG_EXPIRING_SECS = 240
+BACKLOG_EXPIRING_SECS = config_number("backlog_expiring_secs")
 
 
 def _parse_updated_at(value: str) -> float:
@@ -64,9 +71,16 @@ def main() -> int:
             age = round(now - epoch)
             oldest_unprocessed_age = age if oldest_unprocessed_age is None else max(oldest_unprocessed_age, age)
     pending_age = None
+    pending_lease_remaining = None
     try:
         pending = json.loads((DATA_DIR / "pending_reply.json").read_text(encoding="utf-8"))
-        pending_age = round(now - float(pending.get("claimed_at", 0)))
+        # Age since the worker last proved it is alive (claim or
+        # qq_touch_processing.py heartbeat), plus any lease it holds.
+        last_touch = max(float(pending.get("claimed_at", 0) or 0),
+                         float(pending.get("heartbeat_at", 0) or 0))
+        pending_age = round(now - last_touch)
+        pending_lease_remaining = round(
+            max(float(pending.get("lease_until", 0) or 0) - now, 0))
     except Exception:
         pass
     owner_bound = False
@@ -92,6 +106,7 @@ def main() -> int:
         "oldest_unprocessed_age_secs": oldest_unprocessed_age,
         "backlog_expiring": bool(oldest_unprocessed_age is not None and oldest_unprocessed_age > BACKLOG_EXPIRING_SECS),
         "pending_age_secs": pending_age,
+        "pending_lease_remaining_secs": pending_lease_remaining,
         "owner_bound": owner_bound,
         "env_present": env_ok,
     }, ensure_ascii=False, indent=2))

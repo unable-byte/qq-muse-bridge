@@ -47,19 +47,40 @@ if [[ "${new_wake:-0}" -eq 0 ]]; then
   silent "new lines but none wake=true total=$total processed=$processed"
 fi
 
+# Borrowed from luolin1028/wechat-clawbot-bridge (2026-12-15): slow ack.
+# A message still unanswered after slow_ack_secs (bridge_config.json,
+# default 60s) gets exactly one pure-code "正在处理" from qq_slow_ack.py
+# (no model call, does not advance processed). It must run BEFORE the
+# worker-in-progress silent below, or a claimed-but-slow task would
+# never be acked. qq_slow_ack.py itself checks age/window/one-attempt
+# and shares claim.lock with qq_reply.py, so it cannot eat the formal
+# reply's msg_seq. Failures here never block the wake path.
+STALE_SECS=$(jq -r '.claim_stale_secs // 180' "${BRIDGE_DIR}/bridge_config.json" 2>/dev/null || echo 180)
+case "$STALE_SECS" in ''|*[!0-9]*) STALE_SECS=180 ;; esac
+if [[ -x "${BRIDGE_DIR}/.venv/bin/python" ]]; then
+  QQ_NO_PROXY_REFRESH=1 "${BRIDGE_DIR}/.venv/bin/python" "${BRIDGE_DIR}/qq_slow_ack.py" >/dev/null 2>&1 || true
+fi
+
 # Fast path: a fresh pending claim means a worker is already replying.
+# A live processing lease (qq_touch_processing.py --for) also counts as
+# in-progress even when the pending file itself is older than stale:
+# a long blocking call must not be rescue-woken out from under its worker.
 PENDING="${BRIDGE_DIR}/data/pending_reply.json"
 pending_age=0
+lease_until=0
 if [[ -f "$PENDING" ]]; then
   pending_age=$(( $(date +%s) - $(stat -c %Y "$PENDING") ))
-  if [[ "$pending_age" -lt 180 ]]; then
-    silent "worker in progress pending_age=${pending_age}s"
+  lease_until=$(jq -r '.lease_until // 0' "$PENDING" 2>/dev/null || echo 0)
+  case "$lease_until" in ''|*[!0-9.]*) lease_until=0 ;; esac
+  lease_until=${lease_until%.*}
+  if [[ "$pending_age" -lt "$STALE_SECS" || "$lease_until" -gt "$(date +%s)" ]]; then
+    silent "worker in progress pending_age=${pending_age}s lease_until=${lease_until}"
   fi
 fi
 
 # Throttle: don't re-wake for the same total within 60s (backup guard;
 # qq_claim.py flock/pending is the real duplicate protection).
-# D3: bypass the throttle when the pending claim is stale (>=180s, so
+# D3: bypass the throttle when the pending claim is stale (claim_stale_secs, so
 # the first wake evidently failed) or when processed has not advanced
 # since the last wake (the last wake produced no reply, so waiting
 # another 60s only hides the failure).
@@ -69,7 +90,7 @@ last_total=$(printf '%s' "$state" | jq -r '.last_wake_total // 0')
 last_at=$(printf '%s' "$state" | jq -r '.last_wake_at // 0')
 last_processed=$(printf '%s' "$state" | jq -r '.last_wake_processed // -1')
 bypass=0
-[[ "$pending_age" -ge 180 ]] && bypass=1
+[[ "$pending_age" -ge "$STALE_SECS" && "$lease_until" -le "$now" ]] && bypass=1
 [[ "$last_processed" -ge 0 && "$processed" -le "$last_processed" ]] && bypass=1
 if [[ "$bypass" -eq 0 && "$last_total" == "$total" && $((now - last_at)) -lt 60 ]]; then
   silent "already woke for total=$total recently"

@@ -69,6 +69,11 @@ def _refresh_proxy_file_from_env() -> None:
     global _PROXY_FILE_REFRESHED
     if _PROXY_FILE_REFRESHED:
         return
+    # Hook-context sends (qq_slow_ack.py) must never refresh the file:
+    # Hook proxy credentials are only valid inside the Hook context, so
+    # persisting them poisons the systemd/agent fallback (2026-12-14).
+    if os.environ.get("QQ_NO_PROXY_REFRESH") == "1":
+        return
     # Require an actual egress proxy in the original environment, not
     # just NO_PROXY: only then did the successful request prove it.
     if not any(k.lower() in ("http_proxy", "https_proxy", "all_proxy")
@@ -183,11 +188,74 @@ HEALTH_PATH = DATA_DIR / "health.json"
 TOKEN_CACHE_PATH = DATA_DIR / "token_cache.json"
 ACK_STATE_PATH = DATA_DIR / "ack_state.json"
 METRICS_PATH = DATA_DIR / "metrics.jsonl"
+SEND_JOURNAL_PATH = DATA_DIR / "send_journal.jsonl"
+SLOW_ACK_STATE_PATH = DATA_DIR / "slow_ack_state.json"
+
+# Borrowed from luolin1028/wechat-clawbot-bridge (2026-12-15): timeout /
+# lease constants live in one bridge_config.json shared by claim, reply,
+# health, the inbox hook and the slow-ack helper, instead of each file
+# hard-coding its own copy and drifting. Missing/invalid values fall back
+# to these defaults; numbers are clamped to sane ranges so a typo in the
+# config cannot wedge the bridge (e.g. a 0s passive window).
+DEFAULT_CONFIG = {
+    "passive_window_secs": 300,
+    "claim_stale_secs": 180,
+    "slow_ack_enabled": True,
+    "slow_ack_secs": 60,
+    "slow_ack_max_age_secs": 240,
+    "slow_ack_text": "正在处理，请稍等一会 ✨",
+    "gateway_stale_secs": 60,
+    "backlog_expiring_secs": 240,
+    "worker_touch_secs": 60,
+    "max_claim_lease_secs": 1800,
+}
+_CONFIG_RANGES = {
+    "passive_window_secs": (30, 300),
+    "claim_stale_secs": (30, 1800),
+    "slow_ack_secs": (10, 240),
+    "slow_ack_max_age_secs": (30, 300),
+    "gateway_stale_secs": (15, 600),
+    "backlog_expiring_secs": (30, 300),
+    "worker_touch_secs": (10, 600),
+    "max_claim_lease_secs": (60, 7200),
+}
+
+
+def load_bridge_config() -> dict:
+    """bridge_config.json merged over DEFAULT_CONFIG (never raises)."""
+    cfg = dict(DEFAULT_CONFIG)
+    path = Path(os.environ.get("QQ_BRIDGE_CONFIG", str(BASE_DIR / "bridge_config.json")))
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return cfg
+    if not isinstance(raw, dict):
+        return cfg
+    for key, default in DEFAULT_CONFIG.items():
+        value = raw.get(key, default)
+        if isinstance(default, bool):
+            if isinstance(value, bool):
+                cfg[key] = value
+        elif isinstance(default, (int, float)):
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                lo, hi = _CONFIG_RANGES.get(key, (0, 86400))
+                cfg[key] = min(hi, max(lo, value))
+        elif isinstance(value, str) and value.strip():
+            cfg[key] = value.strip()[:200]
+    # The slow ack must fire before its own cutoff, inside the window.
+    cfg["slow_ack_max_age_secs"] = max(cfg["slow_ack_max_age_secs"], cfg["slow_ack_secs"])
+    cfg["slow_ack_max_age_secs"] = min(cfg["slow_ack_max_age_secs"], cfg["passive_window_secs"])
+    return cfg
+
+
+def config_number(name: str) -> float:
+    return float(load_bridge_config()[name])
+
 
 # Passive replies only live ~5 minutes, so an ack older than that can
 # never affect a seq decision again. Pruning to the window (was 24h)
 # stops stale entries from forcing seq 2 on a later retry.
-ACK_TTL_SECS = 300
+ACK_TTL_SECS = config_number("passive_window_secs")
 
 
 def _env(name: str, default: str = "") -> str:

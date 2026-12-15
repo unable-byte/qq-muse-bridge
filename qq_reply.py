@@ -25,6 +25,13 @@ Changes in this patch (see PATCH_NOTES.md):
   the watermark as expired instead of retrying forever.
 - Group replies now cover every GROUP_* event, not only
   GROUP_AT_MESSAGE_CREATE.
+- Borrowed from luolin1028/wechat-clawbot-bridge (2026-12-15): every
+  send outcome is journalled to data/send_journal.jsonl (timestamp,
+  outcome, seq, latency -- never content/openid/msg_id), so "did it
+  actually go out?" is answerable after a crash instead of guessed.
+  Outcomes keep the existing contract: sent / already_sent (40054005,
+  do not resend) / expired (40034005) / failed. The passive window
+  length comes from bridge_config.json, shared with claim/health/hook.
 """
 from __future__ import annotations
 
@@ -37,7 +44,14 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from qq_common import DATA_DIR, METRICS_PATH, PROCESSED_PATH, next_seq_for  # noqa: E402
+from qq_common import (  # noqa: E402
+    DATA_DIR,
+    METRICS_PATH,
+    PROCESSED_PATH,
+    SEND_JOURNAL_PATH,
+    config_number,
+    next_seq_for,
+)
 
 PENDING_PATH = DATA_DIR / "pending_reply.json"
 LOCK_PATH = DATA_DIR / "claim.lock"
@@ -102,6 +116,7 @@ def _send_once(conv: dict, args, timeout: float = 60.0) -> tuple[str, str]:
     re-upload the same file (A5).
     """
     seq = next_seq_for(conv["msg_id"])
+    conv["seq"] = seq
     cmd = [sys.executable, str(SEND_PY), "--type", conv["type"],
            "--target", conv["target"], "--format", args.format,
            "--msg-id", conv["msg_id"], "--msg-seq", str(seq)]
@@ -126,6 +141,21 @@ def _send_once(conv: dict, args, timeout: float = 60.0) -> tuple[str, str]:
     if ran is None:
         return "failed", f"send timed out after {timeout:.0f}s (retry)"
     return _classify_send(*ran)
+
+
+def _journal(outcome: str, seq: int, received_epoch: float) -> None:
+    """Append one send outcome; trim occasionally so it cannot grow forever."""
+    try:
+        now = time.time()
+        entry = {"at": round(now), "outcome": outcome, "seq": seq,
+                 "latency_secs": round(now - received_epoch, 1) if received_epoch else None}
+        with SEND_JOURNAL_PATH.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(entry) + "\n")
+        lines = SEND_JOURNAL_PATH.read_text(encoding="utf-8").splitlines()
+        if len(lines) > 1000:
+            SEND_JOURNAL_PATH.write_text("\n".join(lines[-500:]) + "\n", encoding="utf-8")
+    except Exception:
+        pass  # journalling must never break sending
 
 
 def _record_metric(records: list) -> None:
@@ -212,14 +242,15 @@ def main() -> int:
                               "received_epoch": float(rec.get("received_epoch") or 0)}
 
         now = time.time()
+        passive_window = config_number("passive_window_secs")
         fresh_convs = []
         expired = False
         for conv in convs.values():
             age = now - conv["received_epoch"] if conv["received_epoch"] else 0
-            if conv["received_epoch"] and age > 300:
+            if conv["received_epoch"] and age > passive_window:
                 expired = True
                 continue
-            remaining = 300 - age if conv["received_epoch"] else 60
+            remaining = passive_window - age if conv["received_epoch"] else 60
             conv["timeout"] = max(5.0, min(60.0, remaining))
             fresh_convs.append(conv)
         if not fresh_convs:
@@ -231,6 +262,7 @@ def main() -> int:
         last_error = ""
         for conv in fresh_convs:
             outcome, out = _send_once(conv, args, timeout=conv["timeout"])
+            _journal(outcome, int(conv.get("seq", 0)), conv["received_epoch"])
             if outcome in ("sent", "already_sent"):
                 sent += 1
             elif outcome == "expired":

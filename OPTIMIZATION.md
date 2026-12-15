@@ -291,3 +291,40 @@ jack 定的是官方机器人扫码绑定，这一点没变。
   且模式 600、第二次成功不重写、import 不写；无环境代理进程
   文件原样不动；407 响应不刷新；目标路径不可写时异常被吞、
   响应正常返回。网关未重启。
+
+## 借鉴微信桥 wechat-clawbot-bridge（2026-12-15）
+
+- 背景：jack 发来 luolin1028/wechat-clawbot-bridge（微信 iLink 桥），
+  明确只是借鉴到现有 QQ 项目、能用就加、同步更新 GitHub 与文档。
+  逐项对照后，QQ 这边已有认领锁/防重复发送/发送失败分类/健康检查/
+  快捷回复/5 秒 Hook，不照搬；只补确实缺的五项。
+- 慢确认（`qq_slow_ack.py` + Hook 调用）：消息 >60 秒未正式回复才
+  纯代码发一次「正在处理，请稍等一会 ✨」，240 秒后不再发，不推进
+  水位。即时确认不借（本项目定过不发无意义「收到」）。与正式回复
+  共用 claim.lock 且正式回复在锁内选 seq：慢确认 seq 1 记 ack_state，
+  正式回复自动 seq 2；每条只尝试一次，失败/未知不重试但仍记 seq 已
+  占用，避免正式回复撞 40054005 被当重复丢掉。Hook 上下文发送禁止
+  刷新 `data/proxy.env`（`QQ_NO_PROXY_REFRESH=1`，Hook 代理凭据只在
+  Hook 内有效，写文件会污染网关回退，见 2026-12-14 代理修复）。
+- 长任务心跳/租约（`qq_touch_processing.py`）：worker 每约 60 秒刷
+  心跳、长阻塞前 `--for <秒>`；`qq_claim.py` 救援重认领须心跳过期
+  且租约结束，Hook 租约存活时静默不重复唤醒。`qq_health.py` 新增
+  `pending_lease_remaining_secs`，pending_age 改按最后心跳算。
+- 集中配置 `bridge_config.json`：passive_window / claim_stale /
+  slow_ack / gateway_stale / backlog_expiring / worker_touch /
+  max_claim_lease，认领、回复、健康、Hook、慢确认共用；缺失/写错
+  回退默认、数值钳制（被动窗口最高 300 秒）。
+- 认领分级：单条、无附件、纯打招呼/应答/哈哈才 `tier=light`，其余
+  `full`；只是建议元数据，不丢消息。
+- 发送 journal：`qq_reply.py` 每次发送结果追加
+  `data/send_journal.jsonl`（时间/结果/seq/延迟，无内容/openid），
+  超 1000 行裁到 500 行。
+- 没借：linger 常驻（QQ 被动窗口 5 分钟、worker 执行提前结束，
+  收益对不上风险）、inbox 归档（当前量小，水位重写有竞态风险，
+  等量大再做）、微信协议与媒体 AES 上传（QQ 官方接口已有）。
+- 验证：`tests/test_contract.py` 离线 16 项全过（配置默认/钳制/
+  类型错误、分级 5 例、租约挡救援与过期可重认领、慢确认年轻不发/
+  只尝试一次/seq 记账/水位不动）；py_compile 与 bash -n 通过；
+  真机 `qq_health.py` ready、积压 0，慢确认在无积压时 sent=0；
+  新版 Hook 脚本已部署到实际注册位置。网关未重启（本次改动都在
+  认领/回复/Hook 路径，下条消息即生效）。

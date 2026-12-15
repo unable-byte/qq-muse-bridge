@@ -5,7 +5,17 @@ Atomically (flock) takes ownership of all unprocessed inbox lines:
 writes pending_reply.json with the wake=true records and prints them as
 JSON for the worker to answer. The watermark (processed.txt) is only
 advanced by qq_reply.py after a successful send, so a crashed worker
-never loses a message: a stale pending file (>=180s) is reclaimable.
+never loses a message: a stale pending file is reclaimable once it is
+older than claim_stale_secs (bridge_config.json, default 180s) AND any
+processing lease written by qq_touch_processing.py has expired, so a
+long task that keeps its heartbeat/lease alive is never rescue-claimed
+out from under the worker that owns it.
+
+Borrowed from luolin1028/wechat-clawbot-bridge (2026-12-15): the claim
+also carries a tier. Only a pure greeting/ack/laugh with no attachment
+is "light" (worker may answer briefly without extra file reads);
+anything with a task verb, a question, a reference or an attachment is
+"full". The tier is advisory metadata only -- it never drops a message.
 
 Exit codes: 0 = claimed / nothing to do, 2 = another worker is on it.
 Secrets are never printed; openids/message ids are printed only to the
@@ -16,16 +26,32 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from qq_common import DATA_DIR, INBOX_PATH, PROCESSED_PATH  # noqa: E402
+from qq_common import DATA_DIR, INBOX_PATH, PROCESSED_PATH, config_number  # noqa: E402
 
 PENDING_PATH = DATA_DIR / "pending_reply.json"
 LOCK_PATH = DATA_DIR / "claim.lock"
-STALE_SECS = 180
+STALE_SECS = config_number("claim_stale_secs")
+
+
+_LIGHT_RE = re.compile(
+    r"^(你好|您好|hi|hello|在吗|在么|嗯+|哦+|好+|好的|收到|谢谢|哈哈+|hh+|👍|✨|😂|🤣)"
+    r"[!！。~～ ]*$", re.IGNORECASE)
+
+
+def classify_tier(records: list) -> str:
+    """light only for a single attachment-free greeting/ack/laugh."""
+    if len(records) != 1:
+        return "full"
+    rec = records[0]
+    if rec.get("attachments"):
+        return "full"
+    return "light" if _LIGHT_RE.match(str(rec.get("content", "")).strip()) else "full"
 
 
 def _read_processed() -> int:
@@ -40,11 +66,17 @@ def _do_claim() -> int:
     if PENDING_PATH.exists():
         try:
             pending = json.loads(PENDING_PATH.read_text(encoding="utf-8"))
-            age = time.time() - float(pending.get("claimed_at", 0))
+            now = time.time()
+            last_touch = max(float(pending.get("claimed_at", 0) or 0),
+                             float(pending.get("heartbeat_at", 0) or 0))
+            age = now - last_touch
+            lease_remaining = float(pending.get("lease_until", 0) or 0) - now
         except Exception:
             age = STALE_SECS + 1
-        if age < STALE_SECS:
-            print(json.dumps({"status": "already_claimed", "age_secs": round(age)}))
+            lease_remaining = 0.0
+        if age < STALE_SECS or lease_remaining > 0:
+            print(json.dumps({"status": "already_claimed", "age_secs": round(age),
+                              "lease_remaining_secs": round(max(lease_remaining, 0))}))
             return 2
     lines = []
     if INBOX_PATH.exists():
@@ -66,8 +98,12 @@ def _do_claim() -> int:
         PROCESSED_PATH.write_text(str(len(lines)), encoding="utf-8")
         print(json.dumps({"status": "no_wake", "total": len(lines)}))
         return 0
+    tier = classify_tier(records)
     pending = {
         "claimed_at": time.time(),
+        "heartbeat_at": time.time(),
+        "lease_until": 0,
+        "tier": tier,
         "through_line": len(lines),
         "records": records,
     }
@@ -78,7 +114,7 @@ def _do_claim() -> int:
         os.chmod(PENDING_PATH, 0o600)
     except Exception:
         pass
-    print(json.dumps({"status": "claimed", "count": len(records), "records": records}, ensure_ascii=False))
+    print(json.dumps({"status": "claimed", "count": len(records), "tier": tier, "records": records}, ensure_ascii=False))
     return 0
 
 

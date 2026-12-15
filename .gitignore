@@ -21,6 +21,8 @@ processed.txt
 pending_reply.json
 ack_state.json
 metrics.jsonl
+send_journal.jsonl
+slow_ack_state.json
 bind_window.txt
 inbox_media/
 

@@ -1,0 +1,1 @@
+{"backlog_expiring_secs":240,"claim_stale_secs":180,"gateway_stale_secs":60,"max_claim_lease_secs":1800,"passive_window_secs":300,"slow_ack_enabled":true,"slow_ack_max_age_secs":240,"slow_ack_secs":60,"slow_ack_text":"正在处理，请稍等一会 ✨","worker_touch_secs":60}

@@ -8,6 +8,8 @@
 
 ## 本次更新（见 PATCH_NOTES.md）
 
+- **借鉴微信桥（2026-12-15，参考 luolin1028/wechat-clawbot-bridge，只借做法不接微信）**：① 慢确认：消息超过 60 秒还没正式回复时，收件 Hook 纯代码发一次「正在处理，请稍等一会 ✨」（`qq_slow_ack.py`，不推进水位、不唤醒模型；仍不做即时「收到」确认）；它与正式回复共用认领锁并协调 msg_seq（慢确认用 seq 1 并记入 ack_state，正式回复自动用 seq 2），每条消息最多尝试一次，发送结果未知也不重试、不会吃掉正式回复。② 长任务心跳/租约：worker 长任务每约 60 秒跑 `qq_touch_processing.py`，长阻塞调用前 `--for <秒>` 写租约；认领过期救援必须等心跳过期且租约结束，Hook 在租约存活时不重复唤醒。③ 超时/租约常量集中到 `bridge_config.json`（被动窗口、认领过期、慢确认、健康过期等，认领/回复/健康/Hook 共用，写错自动钳制/回退默认）。④ 认领分级：纯打招呼/应答/哈哈且无附件标 `tier=light`（可简短回），其余一律 `full`。⑤ 发送结果记入 `data/send_journal.jsonl`（只记时间/结果/序号/延迟，不记内容/openid）。⑥ 新增离线契约测试 `tests/test_contract.py`（不联网、不真发）。没借的：即时确认（本项目早已定为不发无意义「收到」）、linger 常驻 worker（QQ 被动窗口只有 5 分钟且 worker 执行会提前结束）、微信 iLink 协议本身。
+
 - **代理失效（407）修复（2026-12-14）**：看门狗 Hook 自身环境的代理轮换失效（407 Proxy Authentication Required）后，每轮盲目覆盖 `data/proxy.env`，且 `qq_common.py` 用文件值覆盖进程环境，导致环境里有新鲜有效代理的发送进程也被失效文件拖死、QQ 发送连败 3 次。修复三处：`qq_common.py` 改为环境变量优先、`proxy.env` 只填缺失（systemd 无环境代理时仍用文件）；看门狗刷新前先验证候选代理隧道可用（有界请求 `https://bots.qq.com/`，源站任意 HTTP 状态码算通，407/连接失败算失效），验证不过不覆盖现有文件；但同日 live 复查证明 Hook 环境的代理凭据只在 Hook 上下文有效、写进文件后对 agent/systemd 仍是死的，所以看门狗刷新已改默认关闭（`QQ_WATCHDOG_REFRESH_PROXY=1` 才开），`proxy.env` 改由 agent 环境维护，看门狗只做单元自愈；维护方式已自动化：带环境代理的进程（agent 上下文的发送/回复）在一次 QQ API 请求拿到正常响应后，把已证明可用的环境代理原子写回 `data/proxy.env`（600、内容相同不写、每进程至多一次、失败不影响发送），systemd 网关无环境代理、永不写该文件，代理轮换后重启不会再用到旧值；`qq_patrol.sh` / `qq_restart.sh` 用 nohup 拉起网关前同样验证继承的代理，失效则清掉代理环境变量、回退 `data/proxy.env`。
 - **网关监督切到 systemd + 看门狗（2026-12-12）**：参考 chuzzhang/muse-qqbot，本机网关从 nohup 迁到 `qq-gateway.service`（`Restart=always`，进程崩了约 5 秒自动拉起），新增看门狗 Hook `hooks/qq-gateway-watchdog.sh`（60 秒纯代码轮询）：每轮从自身环境刷新 `data/proxy.env`（600，不打印值，systemd 不继承 shell 代理）、环境刷新清掉 `/etc` 单元时自动重装并 enable；已有网关进程在跑时只 enable 不启动，绝不双开。注意：VM 被杀/停机时 systemd、看门狗、Hook 一起停，QQ 仍会断，直到 VM 醒来后自愈——这不是常开方案。
 - **新增官方机器人扫码绑定**：`qq_qr_bind.py` + `qr/qq_qr_bridge.mjs`，用腾讯官方 `@tencent-connect/qqbot-connector@1.2.0` 的 `startQrConnect`。手机 QQ 扫码绑定已有机器人，不用手填 AppID/AppSecret，不走个人号扫码登录。凭据写本机 `.env`（600），扫码者预绑定为主人。二维码过期自动刷新，直到扫码成功或主动取消。
@@ -41,7 +43,11 @@ QQ 私聊 / 群 @机器人
 | --- | --- |
 | `qq_gateway.py` | 常驻网关：换 token、连 WebSocket、收消息落盘、写健康状态，断线先 Resume |
 | `qq_common.py` | 共享逻辑：token 缓存、REST 发送、owner/健康状态读写 |
-| `qq_claim.py` | 原子认领待回消息（防重复唤醒、连发合并） |
+| `qq_claim.py` | 原子认领待回消息（防重复唤醒、连发合并、light/full 分级、租约保护） |
+| `qq_slow_ack.py` | 慢确认：超过 60 秒未正式回复时纯代码发一次「正在处理」（Hook 调用，可在配置里关） |
+| `qq_touch_processing.py` | 长任务心跳/租约：`--for <秒>` 防认领被误判死亡而救援重复唤醒 |
+| `bridge_config.json` | 集中配置：被动窗口/认领过期/慢确认/健康过期等常量（认领、回复、健康、Hook 共用） |
+| `tests/test_contract.py` | 离线契约测试（配置钳制、分级、租约、慢确认只尝试一次；不联网不真发） |
 | `qq_reply.py` | 发送 Muse 的正式回复（按会话合并、msg_seq 协调、发送全程持锁、失败分类处理） |
 | `qq_send.py` | 独立发送工具（文本/Markdown/图片/文件，上传前校验文件） |
 | `qq_bind.py` | 打开主人绑定窗口（10 分钟内第一位私聊者成为主人） |
@@ -49,7 +55,7 @@ QQ 私聊 / 群 @机器人
 | `qr/qq_qr_bridge.mjs` | 扫码绑定的 Node 桥：调 `@tencent-connect/qqbot-connector` 的 `startQrConnect` |
 | `qq_worker.py` | 快捷回复 worker：确定性消息直回，开放性问题留给 Muse，带追踪日志 |
 | `OPTIMIZATION.md` | 优化记录：自动唤醒失效的根因、参考项目、改动与验证 |
-| `qq_health.py` | 健康检查（网关状态、积压、绑定状态，不打印密钥） |
+| `qq_health.py` | 健康检查（网关状态、积压、认领心跳/租约、绑定状态，不打印密钥） |
 | `qq_patrol.sh` | 代码巡检：先查网关进程，掉线再按部署方式（systemd 或 nohup）重启验证 |
 | `qq_restart.sh` | 安全重启网关：只按 PID 文件杀进程，再启动并验证 ready |
 | `hooks/qq-inbox-watch.sh` | Muse Hook：有未处理的主人消息才唤醒 Muse |
