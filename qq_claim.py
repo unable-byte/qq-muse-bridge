@@ -32,7 +32,13 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from qq_common import DATA_DIR, INBOX_PATH, PROCESSED_PATH, config_number  # noqa: E402
+from qq_common import (  # noqa: E402
+    DATA_DIR,
+    INBOX_PATH,
+    PROCESSED_PATH,
+    config_number,
+    write_text_atomic,
+)
 
 PENDING_PATH = DATA_DIR / "pending_reply.json"
 LOCK_PATH = DATA_DIR / "claim.lock"
@@ -86,17 +92,28 @@ def _do_claim() -> int:
         print(json.dumps({"status": "empty", "total": len(lines), "processed": processed}))
         return 0
     records = []
+    # A torn/half-written tail line is not "a line to skip": skipping it
+    # and advancing the watermark past it loses that message for good.
+    # Stop at the first unparsable line and leave it for the next read
+    # (the gateway fsyncs complete lines, so this is crash residue).
+    good = 0
+    corrupt_tail = False
     for line in lines[processed:]:
         try:
             rec = json.loads(line)
         except Exception:
-            continue
+            corrupt_tail = True
+            break
+        good += 1
         if rec.get("wake"):
             records.append(rec)
+    through_line = processed + good
     if not records:
         # Only non-wake lines: advance watermark, nothing to answer.
-        PROCESSED_PATH.write_text(str(len(lines)), encoding="utf-8")
-        print(json.dumps({"status": "no_wake", "total": len(lines)}))
+        if through_line > processed:
+            write_text_atomic(PROCESSED_PATH, str(through_line))
+        print(json.dumps({"status": "no_wake", "total": through_line,
+                          "corrupt_tail": corrupt_tail}))
         return 0
     tier = classify_tier(records)
     pending = {
@@ -104,7 +121,7 @@ def _do_claim() -> int:
         "heartbeat_at": time.time(),
         "lease_until": 0,
         "tier": tier,
-        "through_line": len(lines),
+        "through_line": through_line,
         "records": records,
     }
     tmp = PENDING_PATH.with_suffix(".tmp")
@@ -114,7 +131,8 @@ def _do_claim() -> int:
         os.chmod(PENDING_PATH, 0o600)
     except Exception:
         pass
-    print(json.dumps({"status": "claimed", "count": len(records), "tier": tier, "records": records}, ensure_ascii=False))
+    print(json.dumps({"status": "claimed", "count": len(records), "tier": tier,
+                      "corrupt_tail": corrupt_tail, "records": records}, ensure_ascii=False))
     return 0
 
 

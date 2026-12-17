@@ -51,8 +51,10 @@ from qq_common import (  # noqa: E402
     INBOX_PATH,
     INTENTS_GROUP_AND_C2C,
     MEDIA_DIR,
+    append_jsonl_durable,
     get_access_token,
     get_gateway_url,
+    journal_send,
     load_ack_state,
     load_owner,
     record_ack,
@@ -80,13 +82,36 @@ PING_WORDS = {"测速", "ping", "Ping", "PING", "测试速度"}
 
 
 def _code_send(kind: str, target: str, text: str, msg_id: str, conv_key: str, is_ack: bool) -> None:
-    try:
-        resp = send_text(kind, target, text, msg_id=msg_id, msg_seq=1)
-        if is_ack and resp.get("id"):
-            record_ack(msg_id, conv_key)
-        log(f"code {'ack' if is_ack else 'ping'} sent ok={bool(resp.get('id'))}")
-    except Exception as e:  # noqa: BLE001 - ack must never crash the gateway
-        log(f"code send failed: {type(e).__name__}: {str(e)[:200]}")
+    """Send a code-path reply under the shared three-state contract.
+
+    The old version logged any failure and returned: the user got no
+    reply, and nothing recorded whether it might actually have gone
+    out. Now a definite rejection is retried once, an unknown outcome
+    (transport error / timeout: the request may have reached QQ) is
+    journalled and never retried -- a resend would duplicate the
+    reply -- and every attempt lands in send_journal.jsonl.
+    """
+    label = "ack" if is_ack else "ping"
+    for attempt in (1, 2):
+        started = time.time()
+        try:
+            resp = send_text(kind, target, text, msg_id=msg_id, msg_seq=1)
+        except Exception as e:  # noqa: BLE001 - ack must never crash the gateway
+            journal_send("unknown", 1, time.time() - started,
+                         channel="code", attempt=attempt)
+            log(f"code {label} unknown: {type(e).__name__}: {str(e)[:200]}")
+            return
+        if resp.get("id"):
+            if is_ack:
+                record_ack(msg_id, conv_key)
+            journal_send("sent", 1, time.time() - started, channel="code", attempt=attempt)
+            log(f"code {label} sent ok=True")
+            return
+        journal_send("not_sent", 1, time.time() - started, channel="code", attempt=attempt)
+        log(f"code {label} rejected code={resp.get('code')} message={str(resp.get('message'))[:120]}")
+        if attempt == 1:
+            time.sleep(1)
+    log(f"code {label} gave up after 2 attempts")
 
 
 def _code_send_async(kind: str, target: str, text: str, msg_id: str, conv_key: str, is_ack: bool) -> None:
@@ -182,36 +207,77 @@ def download_attachment(url: str, name_hint: str, msg_id: str = "") -> tuple[str
 # B3: bounded seen-set for platform redeliveries (msg_id -> expiry).
 # A redelivery used to re-send the ping reply and re-append the inbox
 # line. Guarded by a lock: handle_event runs in worker threads.
+#
+# Reservation vs. commit: a msg_id is only remembered as "seen" after
+# its inbox line is durably on disk. The old code marked it up-front,
+# so an append that failed (disk full, killed mid-download) lost the
+# message for good -- the platform's redelivery was then dropped as a
+# duplicate. _abort_seen() releases the reservation when processing
+# fails, so the redelivery still gets through.
 _seen_lock = threading.Lock()
 _seen_ids: dict[str, float] = {}
+_inflight: set[str] = set()
 
 
 def _is_duplicate(msg_id: str) -> bool:
+    """Reserve msg_id, or report True if it is in flight / already seen."""
     if not msg_id:
         return False
     now = time.time()
     with _seen_lock:
         for k in [k for k, v in _seen_ids.items() if v < now]:
             del _seen_ids[k]
-        if msg_id in _seen_ids:
+        if msg_id in _seen_ids or msg_id in _inflight:
             return True
         if len(_seen_ids) >= 1000:
             oldest = min(_seen_ids, key=_seen_ids.get)
             del _seen_ids[oldest]
-        _seen_ids[msg_id] = now + 300  # TTL matches the passive window
+        _inflight.add(msg_id)
         return False
 
 
+def _commit_seen(msg_id: str) -> None:
+    """The inbox line is durable: remember the id for the passive window."""
+    if not msg_id:
+        return
+    with _seen_lock:
+        _inflight.discard(msg_id)
+        _seen_ids[msg_id] = time.time() + 300  # TTL matches the passive window
+
+
+def _abort_seen(msg_id: str) -> None:
+    """Processing failed before the line was durable: allow the redelivery."""
+    if not msg_id:
+        return
+    with _seen_lock:
+        _inflight.discard(msg_id)
+
+
 def handle_event(event_type: str, d: dict) -> None:
+    """Handle one dispatched event; the inbox line must land on disk.
+
+    Order matters: the record is appended durably BEFORE the id is
+    remembered as seen, and before the code-path ping reply goes out.
+    """
+    msg_id = d.get("id", "")
+    if _is_duplicate(msg_id):
+        log(f"duplicate event skipped id=...{str(msg_id)[-8:]}")
+        return
+    try:
+        _handle_event_inner(event_type, d)
+    except Exception:
+        _abort_seen(msg_id)
+        raise
+    _commit_seen(msg_id)
+
+
+def _handle_event_inner(event_type: str, d: dict) -> None:
     author = d.get("author") or {}
     user_openid = author.get("user_openid", "")
     member_openid = author.get("member_openid", "")
     group_openid = d.get("group_openid", "")
     content = d.get("content", "") or ""
     msg_id = d.get("id", "")
-    if _is_duplicate(msg_id):
-        log(f"duplicate event skipped id=...{msg_id[-8:]}")
-        return
 
     attachments = []
     for att in d.get("attachments") or []:
@@ -274,12 +340,16 @@ def handle_event(event_type: str, d: dict) -> None:
         wake = group_openid in allow
 
     # Code-first: deterministic ping -> code replies instantly, agent sleeps.
+    # The actual send is deferred until after the inbox append: replying
+    # to a message that then failed to reach the inbox would leave the
+    # user answered and the bridge with no record of the message.
     handled_by = ""
+    ping_args: tuple | None = None
     if wake and content.strip() in PING_WORDS:
         kind = "group" if event_type.startswith("GROUP") else "c2c"
         target = group_openid if kind == "group" else user_openid
-        _code_send_async(kind, target, f"在，代码直回，网关时间 {time.strftime('%H:%M:%S')}", msg_id,
-                         f"{kind}:{target}", is_ack=False)
+        ping_args = (kind, target, f"在，代码直回，网关时间 {time.strftime('%H:%M:%S')}", msg_id,
+                     f"{kind}:{target}", False)
         wake = False
         handled_by = "code:ping"
 
@@ -298,9 +368,48 @@ def handle_event(event_type: str, d: dict) -> None:
         "received_epoch": time.time(),
     }
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    with INBOX_PATH.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    # fsync before returning: this line is the only copy of the message
+    # that will ever exist (the platform does not replay).
+    append_jsonl_durable(INBOX_PATH, record)
     log(f"{event_type} wake={wake} len={len(content)}")
+    if ping_args is not None:
+        _code_send_async(*ping_args)
+
+
+class AckTracker:
+    """Heartbeat ping/ACK bookkeeping for one WebSocket session.
+
+    Sending op1 and never looking at the op11 ACK is how a half-dead
+    socket keeps looking healthy: the TCP connection is still open, the
+    server just stopped delivering, no frame ever arrives, and the
+    watchdog only fires after two intervals while messages pile up on
+    a side that will never replay them. The heartbeat loop pings, then
+    waits for an ACK; a ping that stays unacknowledged past two
+    intervals tears the session down into a Resume.
+    """
+
+    def __init__(self, interval: float, started: float) -> None:
+        self.interval = interval
+        self.started = started
+        self.last_ping: float | None = None
+        self.last_ack: float | None = None
+        self.acked_since_ping = True
+
+    def ping_sent(self, now: float) -> None:
+        self.last_ping = now
+        self.acked_since_ping = False
+
+    def ack_received(self, now: float) -> None:
+        self.last_ack = now
+        self.acked_since_ping = True
+
+    def deadline(self) -> float:
+        """Seconds after the ping at which the ACK is considered lost."""
+        return (self.last_ping if self.last_ping is not None else self.started) + self.interval * 2
+
+    def overdue(self, now: float) -> bool:
+        """True when the last ping went unacknowledged past two intervals."""
+        return self.last_ping is not None and not self.acked_since_ping and now > self.deadline()
 
 
 async def run_session(session_id: str, last_seq: int | None) -> tuple[str, int | None]:
@@ -324,8 +433,10 @@ async def run_session(session_id: str, last_seq: int | None) -> tuple[str, int |
     url = get_gateway_url()
     heartbeat_interval = 30.0
     hb_failed = asyncio.Event()
+    ack_event = asyncio.Event()
+    ack_tracker = AckTracker(heartbeat_interval, time.monotonic())
     health: dict = {"bot": "", "session_id": session_id, "last_seq": last_seq,
-                    "last_dispatch_at": None}
+                    "last_dispatch_at": None, "last_ack_at": None}
     # A resumed session never sees READY, so the bot name must survive
     # across run_session calls; otherwise touch_health() no-ops (bot
     # empty) and health.json goes stale while the WS is actually alive.
@@ -348,7 +459,8 @@ async def run_session(session_id: str, last_seq: int | None) -> tuple[str, int |
         write_health({"state": "ready", "bot": health["bot"],
                       "session_id": health["session_id"],
                       "last_seq": health["last_seq"],
-                      "last_dispatch_at": health["last_dispatch_at"]})
+                      "last_dispatch_at": health["last_dispatch_at"],
+                      "last_ack_at": health["last_ack_at"]})
 
     proxy = os.environ.get("https_proxy") or os.environ.get("HTTPS_PROXY") or None
     # B4: open_timeout so a handshake that never completes cannot hang.
@@ -357,6 +469,7 @@ async def run_session(session_id: str, last_seq: int | None) -> tuple[str, int |
         hello = json.loads(await asyncio.wait_for(ws.recv(), timeout=15))
         if hello.get("op") == 10:
             heartbeat_interval = float((hello.get("d") or {}).get("heartbeat_interval", 30000)) / 1000.0
+        ack_tracker.interval = heartbeat_interval
         watchdog = max(heartbeat_interval * 2, 30.0)
 
         if session_id:
@@ -378,12 +491,28 @@ async def run_session(session_id: str, last_seq: int | None) -> tuple[str, int |
         async def heartbeat() -> None:
             while True:
                 await asyncio.sleep(max(heartbeat_interval - 2, 5))
+                ack_event.clear()
+                ack_tracker.ping_sent(time.monotonic())
                 try:
                     await ws.send(json.dumps({"op": 1, "d": last_seq}))
                 except Exception as e:  # noqa: BLE001 - B5: log, signal, stop
                     log(f"heartbeat failed: {type(e).__name__}: {str(e)[:200]}")
                     hb_failed.set()
                     return
+                # Never treat "the bytes went into the socket" as proof of
+                # life. Wait for op11; a session that stops ACKing is
+                # half-dead and must Resume instead of silently missing
+                # every message until the TCP stack notices.
+                wait_s = max(ack_tracker.deadline() - time.monotonic(), 0.1)
+                try:
+                    await asyncio.wait_for(ack_event.wait(), timeout=wait_s)
+                except asyncio.TimeoutError:
+                    ack_event.clear()
+                    if ack_tracker.overdue(time.monotonic()):
+                        log(f"heartbeat: no op11 ACK within {wait_s:.0f}s, reconnecting")
+                        hb_failed.set()
+                        return
+                    continue
                 touch_health()
 
         async def consume(queue: asyncio.Queue) -> None:
@@ -405,6 +534,11 @@ async def run_session(session_id: str, last_seq: int | None) -> tuple[str, int |
             while True:
                 if hb_failed.is_set() or hb.done():
                     log("heartbeat task ended, reconnecting")
+                    break
+                if consumer.done():
+                    # The consumer exited: nothing drains the queue any
+                    # more, so events would silently pile up unseen.
+                    log("dispatch consumer ended, reconnecting")
                     break
                 try:
                     raw = await asyncio.wait_for(ws.recv(), timeout=watchdog)
@@ -436,6 +570,11 @@ async def run_session(session_id: str, last_seq: int | None) -> tuple[str, int |
                     elif t == "RESUMED":
                         log("RESUMED")
                         touch_health(force=True)
+                elif op == 11:  # heartbeat ACK
+                    ack_tracker.ack_received(time.monotonic())
+                    health["last_ack_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                    ack_event.set()
+                    touch_health()
                 elif op == 7:  # reconnect requested
                     log("server requested reconnect (op 7)")
                     break
@@ -445,6 +584,14 @@ async def run_session(session_id: str, last_seq: int | None) -> tuple[str, int |
                     break
         finally:
             hb.cancel()
+            # Events already accepted must reach the inbox before the
+            # session ends: the platform does not redeliver, so cancelling
+            # the consumer outright dropped every queued message on op7 /
+            # op9 / watchdog reconnects.
+            try:
+                await asyncio.wait_for(queue.join(), timeout=20)
+            except asyncio.TimeoutError:
+                log(f"queue drain timed out, {queue.qsize()} event(s) unprocessed")
             consumer.cancel()
     return session_id, last_seq
 

@@ -328,3 +328,57 @@ jack 定的是官方机器人扫码绑定，这一点没变。
   真机 `qq_health.py` ready、积压 0，慢确认在无积压时 sent=0；
   新版 Hook 脚本已部署到实际注册位置。网关未重启（本次改动都在
   认领/回复/Hook 路径，下条消息即生效）。
+
+## 网关接线层三条静默丢消息修复（2026-12-17，分支 fix/leftover-issues）
+
+按 README 评审的第一档顺序（阻塞读循环 / 心跳 ACK / 发送无三态契约）
+移植微信桥已合入的做法。共同点：宁可多一条「未知」记录，也不要让
+一条消息在没有任何痕迹的情况下消失。
+
+- ① inbox 落盘不可靠 + 去重先于落盘（`qq_gateway.py`、`qq_common.py`、
+  `qq_claim.py`、`qq_worker.py`）
+  - `append_jsonl_durable()`：`os.write` + `fsync`，inbox 行在函数返回
+    前已落盘。原来是缓冲 `open("a").write()`，进程被杀时行还在页缓存。
+  - seen-set 改为「预留 / 提交 / 回滚」：`_is_duplicate()` 只预留，
+    inbox 行落盘成功后才 `_commit_seen()`；处理中抛异常则 `_abort_seen()`，
+    平台重投还能正常进来。原来先记 seen 再落盘，落盘失败就把该 msg_id
+    永久当重复吞掉。
+  - 代码直回的 ping 改到落盘之后发出：先回复再丢消息等于用户被答了、
+    桥里却没有这条记录。
+  - `qq_claim.py` / `qq_worker.py` 遇到不可解析的尾行停在它前面，不再
+    `continue` 跳过——跳过后水位会越过它，那条消息就永久丢了；
+    claim 输出增加 `corrupt_tail`，`through_line` 按实际解析成功的行数算。
+- ② 心跳只发不校验 op11 ACK（`qq_gateway.py`、`qq_health.py`）
+  - 新增 `AckTracker`（纯类，可离线测试）：ping 时间、ACK 时间、
+    是否已 ACK、deadline（ping + 2 个间隔）。
+  - 心跳循环发 op1 后等 op11：`wait_for(ack_event, deadline)`，超时且
+    `overdue()` 为真就记日志、`hb_failed`、按 Resume 重连。半死连接
+    以前会一直「ready」，平台不重放离线消息。
+  - 读循环 op 11 记 `last_ack_at` 并写 health；`qq_health.py` 新增
+    `gateway_last_ack_at` / `gateway_last_ack_age_secs` / `gateway_ack_stale`。
+  - 会话结束（op7 / op9 / watchdog / 心跳失败）先 `await queue.join()`
+    有界排空（20 秒）再 `consumer.cancel()`；原来直接取消，队列里已
+    接受的事件全部丢弃。另外 consumer 意外退出也会触发重连。
+- ③ 发送路径没有三态契约（`qq_common.py`、`qq_send.py`、`qq_reply.py`）
+  - `qq_common` 新增 `SEND_OK=0` / `SEND_NOT_SENT=2` / `SEND_UNKNOWN=3`
+    与 `TransportError`：只有传输层失败/超时算「未知」，缺凭证、平台
+    4xx 明确拒绝算「未发出」，可以重试。
+  - `qq_send.py` 按三态返回退出码；5xx（网关已收下但没给结果）与消息
+    POST 的传输异常返回 3，不返回 1。
+  - `qq_reply.py` outcome 从 sent/already_sent/expired/failed 扩成
+    sent/already_sent/expired/not_sent/unknown。unknown 视为已结算：
+    写 journal、推进水位、清 pending，但绝不重发（可能已送达，重发
+    就是给用户重复消息）；只有 not_sent 保留 pending 交给下一轮。
+    子进程超时也算 unknown（原来算 failed，会重发）。
+  - journal 先写后截断：`journal_send("attempt", ...)` 在每次子进程
+    调用之前落盘，结果之后再写一条；`attempt` 没有配对结果即说明
+    崩溃在发送中，按未知处理。水位写 `write_text_atomic()`（tmp →
+    fsync → replace → 目录 fsync），`_finish_locked()` 只在 journal
+    落盘之后执行。
+  - 网关代码直回 `_code_send()` 同样走三态：明确拒绝重试一次，未知
+    只记 journal 不再重发，每次尝试都进 journal。
+- 验证：新增 `tests/test_wiring.py` 47 项离线用例（durable append /
+  原子写 / journal 裁剪与顺序、seen 预留-提交-回滚、append 失败仍可
+  重投、ACK 超时判定、三态映射 7 例、unknown 结算 vs not_sent 保留、
+  超时算未知、尾行撕裂不跳过）；`tests/test_contract.py` 原 17 项全过；
+  全部 py_compile 通过。未连真机（本次只改接线/发送/落盘路径）。

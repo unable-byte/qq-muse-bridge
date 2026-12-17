@@ -49,6 +49,14 @@ def main() -> int:
     updated_at = health.get("updated_at", "")
     if updated_at:
         gateway_age = round(now - _parse_updated_at(updated_at))
+    # A gateway that stopped ACKing its own heartbeats is half-dead even
+    # while the health file still says "ready": it is refreshing on a
+    # timer, not because the socket is alive.
+    ack_age = None
+    last_ack_at = health.get("last_ack_at") or ""
+    if last_ack_at:
+        ack_age = round(now - _parse_updated_at(last_ack_at))
+    ack_stale = ack_age is not None and ack_age > GATEWAY_STALE_SECS * 2
     total = 0
     oldest_unprocessed_age = None
     try:
@@ -100,6 +108,9 @@ def main() -> int:
         "gateway_updated_at": updated_at,
         "gateway_age_secs": gateway_age,
         "gateway_fresh": gateway_fresh,
+        "gateway_last_ack_at": last_ack_at,
+        "gateway_last_ack_age_secs": ack_age,
+        "gateway_ack_stale": ack_stale,
         "inbox_total": total,
         "processed": processed,
         "backlog": backlog,

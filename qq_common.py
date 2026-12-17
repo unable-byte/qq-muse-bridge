@@ -29,6 +29,21 @@ TOKEN_URL = "https://bots.qq.com/app/getAppAccessToken"
 DEFAULT_API_BASE = "https://api.bot.qq.com"  # unified domain; legacy: https://api.sgroup.qq.com
 INTENTS_GROUP_AND_C2C = 1 << 25  # GROUP_AND_C2C_EVENT: C2C_MESSAGE_CREATE + GROUP_AT_MESSAGE_CREATE
 
+# Three-state send contract, borrowed from luolin1028/wechat-clawbot-bridge
+# (2026-12-17). A sender may only claim three things about a send:
+#   SEND_OK       -- the platform returned a message id: it went out.
+#   SEND_NOT_SENT -- the platform (or a local check) rejected it before
+#                    accepting: safe to retry, nobody saw it.
+#   SEND_UNKNOWN  -- the request left this process but no answer came
+#                    back (timeout / transport error / 5xx). Retrying
+#                    can duplicate the user's message, so qq_reply.py
+#                    settles it instead of resending.
+# qq_send.py exits with these codes; qq_reply.py and the gateway code
+# path share them instead of treating every failure as "retry".
+SEND_OK = 0
+SEND_NOT_SENT = 2
+SEND_UNKNOWN = 3
+
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = Path(os.environ.get("QQ_BRIDGE_DATA_DIR", str(BASE_DIR / "data")))
 
@@ -283,6 +298,14 @@ def api_base() -> str:
 _SESSION = None
 
 
+class TransportError(RuntimeError):
+    """The request left this process but no trustworthy answer came back.
+
+    Only this class may be read as "delivery unknown": a missing token or
+    a platform 4xx means nothing was accepted, which is safe to retry.
+    """
+
+
 def _get_session():
     # B6: one shared requests.Session instead of a fresh TCP/TLS
     # connection per call. Use requests: urllib can fail with 407
@@ -313,7 +336,9 @@ def _http_json(method: str, url: str, body: dict | None = None, headers: dict | 
             if attempt < 2:
                 time.sleep(0.5 * (2 ** attempt))
                 continue
-            raise
+            # Transport failure after retries: the peer may or may not
+            # have received the body. Callers must treat it as unknown.
+            raise TransportError(f"{type(e).__name__}: {str(e)[:200]}") from e
         if resp.status_code in (429,) or resp.status_code >= 500:
             if attempt < 2:
                 wait = 0.5 * (2 ** attempt)
@@ -325,7 +350,7 @@ def _http_json(method: str, url: str, body: dict | None = None, headers: dict | 
                 continue
         break
     if resp is None:
-        raise RuntimeError(f"http request failed: {last_exc}")
+        raise TransportError(f"http request failed: {last_exc}")
     raw = resp.text or ""
     try:
         data = json.loads(raw) if raw.strip() else {}
@@ -504,10 +529,93 @@ def next_seq_for(msg_id: str) -> int:
     return 2
 
 
+def _fsync_dir(path: Path) -> None:
+    """fsync a directory so a completed replace survives a power loss."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except Exception:
+        return
+    try:
+        os.fsync(fd)
+    except Exception:
+        pass
+    finally:
+        os.close(fd)
+
+
+def write_text_atomic(path: Path, text: str, mode: int | None = None) -> None:
+    """Write a file atomically and durably: tmp -> fsync -> replace -> dir fsync.
+
+    tmp+replace alone only protects readers from a torn read. Without the
+    fsync the new content can still be in the page cache when the machine
+    dies, and the old content comes back -- a lost watermark replays
+    messages that were already answered. Used for processed.txt, health
+    and the journal trim.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        if mode is not None:
+            os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except Exception:
+            pass
+        raise
+    _fsync_dir(path.parent)
+
+
+def append_jsonl_durable(path: Path, record: dict) -> None:
+    """Append one JSON line and fsync it before returning.
+
+    The inbox line is the only durable copy of an inbound message (the
+    platform never replays), so it must be on disk before the gateway
+    moves on: a buffered ``open("a").write()`` can sit in the page cache
+    and be lost with the process, and a torn tail line then silently
+    skips that message in qq_claim.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(record, ensure_ascii=False) + "\n"
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        os.write(fd, line.encode("utf-8"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def journal_send(outcome: str, seq: int = 0, latency_secs: float | None = None,
+                 **extra: object) -> None:
+    """Append one send outcome to data/send_journal.jsonl, durably.
+
+    Field names stay the ones qq_reply.py already wrote (at/outcome/seq/
+    latency_secs) so old readers keep working; extra fields (phase,
+    attempt, channel) are additive. Never raises: journalling must not
+    break sending.
+    """
+    try:
+        entry = {"at": round(time.time()), "outcome": str(outcome)[:40],
+                 "seq": int(seq or 0),
+                 "latency_secs": None if latency_secs is None else round(latency_secs, 1)}
+        entry.update({k: v for k, v in extra.items() if v is not None})
+        append_jsonl_durable(SEND_JOURNAL_PATH, entry)
+        try:
+            lines = SEND_JOURNAL_PATH.read_text(encoding="utf-8").splitlines()
+            if len(lines) > 1000:
+                write_text_atomic(SEND_JOURNAL_PATH, "\n".join(lines[-500:]) + "\n")
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+
 def write_health(state: dict) -> None:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
     state = dict(state)
     state["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    tmp = HEALTH_PATH.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(HEALTH_PATH)
+    write_text_atomic(HEALTH_PATH, json.dumps(state, ensure_ascii=False, indent=2))

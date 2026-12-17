@@ -48,9 +48,10 @@ from qq_common import (  # noqa: E402
     DATA_DIR,
     METRICS_PATH,
     PROCESSED_PATH,
-    SEND_JOURNAL_PATH,
+    journal_send,
     config_number,
     next_seq_for,
+    write_text_atomic,
 )
 
 PENDING_PATH = DATA_DIR / "pending_reply.json"
@@ -73,9 +74,14 @@ def _read_pending() -> dict | None:
 
 
 def _finish_locked(through_line: int) -> None:
-    """Advance the watermark and clear pending. Call with the send lock held."""
+    """Settle the claim: watermark first, then clear pending.
+
+    Call with the send lock held and only after the outcome is journalled.
+    The watermark write is atomic and fsynced (qq_common): a torn or lost
+    watermark either replays answered messages or skips unread ones.
+    """
     if through_line > _read_processed():
-        PROCESSED_PATH.write_text(str(through_line), encoding="utf-8")
+        write_text_atomic(PROCESSED_PATH, str(through_line))
     PENDING_PATH.unlink(missing_ok=True)
 
 
@@ -97,6 +103,12 @@ def _run_send(cmd: list[str], timeout: float) -> tuple[int, str] | None:
 
 
 def _classify_send(code: int, out: str) -> tuple[str, str]:
+    """Map qq_send.py's exit code onto the shared three-state contract.
+
+    sent / already_sent / expired  -> settled, advance the watermark
+    not_sent                       -> definitely not delivered, retryable
+    unknown                        -> may have been delivered, never resend
+    """
     if code == 0:
         return "sent", out
     err = _send_error_code(out)
@@ -104,16 +116,26 @@ def _classify_send(code: int, out: str) -> tuple[str, str]:
         return "already_sent", out
     if err == "40034005":
         return "expired", out
-    return "failed", out
+    if code == 3 or '"unknown": true' in out:
+        return "unknown", out
+    if code == 2:
+        return "not_sent", out
+    return "not_sent", out
 
 
 def _send_once(conv: dict, args, timeout: float = 60.0) -> tuple[str, str]:
-    """One attempt to send to one conversation. Returns (outcome, output).
+    """Send to one conversation. Returns (outcome, output).
 
-    outcome is "sent", "already_sent" (40054005), "expired" (40034005)
-    or "failed". A subprocess timeout returns "failed" with a short
-    note (A3). A media-upload failure is not retried: retrying would
-    re-upload the same file (A5).
+    outcome is "sent", "already_sent" (40054005), "expired" (40034005),
+    "not_sent" (definitely not delivered) or "unknown" (may have been
+    delivered). Only "not_sent" is retried -- once, in-process. A
+    subprocess timeout is "unknown" (the POST may already have reached
+    QQ, so a retry duplicates it), and a media-upload failure is not
+    retried at all (retrying re-uploads the same file, A5).
+
+    Every attempt is journalled BEFORE it runs, so a crash mid-send
+    leaves an "attempt" line with no outcome: answerable as unknown
+    instead of guessed as not-sent.
     """
     seq = next_seq_for(conv["msg_id"])
     conv["seq"] = seq
@@ -126,36 +148,28 @@ def _send_once(conv: dict, args, timeout: float = 60.0) -> tuple[str, str]:
                       ("--voice", args.voice), ("--file", args.file)):
         if val:
             cmd += [flag, val]
-    ran = _run_send(cmd, timeout)
-    if ran is None:
-        return "failed", f"send timed out after {timeout:.0f}s"
-    outcome, out = _classify_send(*ran)
-    if outcome != "failed":
-        return outcome, out
-    if "media upload failed" in out:
-        return "failed", out
-    # One code-side retry for other errors only; the agent should not
-    # spend a turn on this.
-    time.sleep(2)
-    ran = _run_send(cmd, timeout)
-    if ran is None:
-        return "failed", f"send timed out after {timeout:.0f}s (retry)"
-    return _classify_send(*ran)
+    for attempt in (1, 2):
+        journal_send("attempt", seq, channel="reply", attempt=attempt)
+        ran = _run_send(cmd, timeout)
+        if ran is None:
+            return "unknown", f"send timed out after {timeout:.0f}s"
+        outcome, out = _classify_send(*ran)
+        if outcome in ("unknown", "sent", "already_sent", "expired"):
+            return outcome, out
+        if "media upload failed" in out:
+            return "not_sent", out
+        if attempt == 1:
+            # One code-side retry, only for a definite rejection.
+            time.sleep(2)
+            continue
+        return "not_sent", out
+    return "not_sent", ""
 
 
 def _journal(outcome: str, seq: int, received_epoch: float) -> None:
-    """Append one send outcome; trim occasionally so it cannot grow forever."""
-    try:
-        now = time.time()
-        entry = {"at": round(now), "outcome": outcome, "seq": seq,
-                 "latency_secs": round(now - received_epoch, 1) if received_epoch else None}
-        with SEND_JOURNAL_PATH.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(entry) + "\n")
-        lines = SEND_JOURNAL_PATH.read_text(encoding="utf-8").splitlines()
-        if len(lines) > 1000:
-            SEND_JOURNAL_PATH.write_text("\n".join(lines[-500:]) + "\n", encoding="utf-8")
-    except Exception:
-        pass  # journalling must never break sending
+    """Append one send outcome durably (shared helper, never raises)."""
+    latency = (time.time() - received_epoch) if received_epoch else None
+    journal_send(outcome, seq, latency, channel="reply")
 
 
 def _record_metric(records: list) -> None:
@@ -259,23 +273,48 @@ def main() -> int:
             return 0
 
         sent = 0
+        unknown = 0
+        retryable = False
         last_error = ""
         for conv in fresh_convs:
             outcome, out = _send_once(conv, args, timeout=conv["timeout"])
             _journal(outcome, int(conv.get("seq", 0)), conv["received_epoch"])
             if outcome in ("sent", "already_sent"):
                 sent += 1
+            elif outcome == "unknown":
+                # May have been delivered. Settle it: the journal says
+                # "unknown", and a resend would duplicate the user's
+                # message if the first one did go out.
+                unknown += 1
+                last_error = out[:300]
+                print(json.dumps({"status": "unknown", "outcome": "unknown",
+                                  "error": last_error[:200]}))
             elif outcome == "expired":
                 expired = True
             else:
+                # Definitely not delivered: keep the claim so a later
+                # run retries it. Never silently advance past it.
+                retryable = True
                 last_error = out[:300]
-                print(json.dumps({"status": "error", "error": last_error}))
-                return 1
 
+        if retryable:
+            # Pending stays; the watermark does not move.
+            print(json.dumps({"status": "error", "error": last_error,
+                              "unknown": unknown}))
+            return 1
+
+        # Outcome is journalled before the claim is truncated: after a
+        # crash you can still tell whether the reply went out.
         _finish_locked(through_line)
         _record_metric(records)
-        status = "expired" if (sent == 0 and expired) else "sent"
-        print(json.dumps({"status": status, "replies": sent, "count": len(records)}))
+        if sent == 0 and unknown:
+            status = "unknown"
+        elif sent == 0 and expired:
+            status = "expired"
+        else:
+            status = "sent"
+        print(json.dumps({"status": status, "replies": sent, "unknown": unknown,
+                          "count": len(records)}))
         return 0
     finally:
         lock_file.close()

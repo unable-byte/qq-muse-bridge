@@ -245,7 +245,9 @@ def _peek_records() -> list[dict]:
         try:
             rec = json.loads(line)
         except Exception:
-            continue
+            # Torn tail: stop here instead of skipping it. A skipped line
+            # is a message the watermark then walks past for good.
+            break
         if rec.get("wake"):
             records.append(rec)
     return records
